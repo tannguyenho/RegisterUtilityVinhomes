@@ -1,0 +1,233 @@
+/* Design system "Ban Mai" — Giai đoạn 2.
+   Ba lớp: primitive → semantic → component. Component chỉ dùng lớp semantic. */
+
+:root {
+  /* màu — semantic */
+  --bg: #f2f6f3;
+  --surface: #fff;
+  --surface-sunk: #e9f0eb;
+  --ink: #16241d;
+  --ink-2: #3d5248;
+  --ink-3: #5f7268;
+  --ink-4: #8a9a91; /* chỉ cho chữ ≥18px hoặc icon phụ trợ */
+  --border: #d6e0da;
+  --border-strong: #b9c9c0;
+  --brand: #1d7a55;
+  --brand-press: #14573c;
+  /* Chữ/icon nằm trên nền brand. Không hardcode #fff: ở dark theme
+     brand là xanh sáng, và ở canh đêm brand là hổ phách — trắng trên
+     hổ phách chỉ đạt 1.78:1, không đọc được. */
+  --on-brand: #fff;
+  --brand-tint: #dce8e0;
+  --brand-wash: #f0f7f2;
+  --info: #2e5c8a;
+  --info-tint: #e7eef6;
+  --attn: #9a5b2e;
+  --attn-tint: #fbf0e7;
+  --danger: #b4342b;
+  --danger-tint: #fcedeb;
+  --ok: #1d7a55;
+  --ok-tint: #dce8e0;
+  --lamp: #f4b84a;
+
+  /* canh đêm */
+  /* Chàm sâu, không phải đen: nền đêm vẫn phải đọc ra là một màu.
+     Viền đạt >=3:1 với cả nền lẫn mặt thẻ (WCAG 1.4.11) để cạnh card hiện rõ. */
+  --night-bg: #16223c;
+  --night-surface: #22304f;
+  --night-raise: #1b2743;
+  --night-border: #617ab4;
+  --night-ink: #e9eef7;
+  --night-ink-3: #9aa6bc;
+  --night-ok: #57c785;
+
+  /* chữ */
+  --font: "Lexend", system-ui, sans-serif;
+  --font-mono: "Space Grotesk", ui-monospace, Menlo, monospace;
+  --fs-display: 2.75rem;
+  --fs-h1: 1.75rem;
+  --fs-h2: 1.3125rem;
+  --fs-h3: 1.0625rem;
+  --fs-body-lg: 1rem;
+  --fs-body: 0.9375rem;
+  --fs-sm: 0.8125rem; /* sàn cứng — không có gì nhỏ hơn 13px */
+
+  /* khoảng cách */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
+  --s8: 32px;
+  --s12: 48px;
+
+  /* --- thang layout: chỉ 5 biến này đổi theo bề ngang màn hình ---
+     Component không được viết lại breakpoint; chúng đọc token là đủ. */
+  --gutter: 20px;
+  --page-y: 20px;
+  --page-y-end: 32px;
+  /* Nội dung trải hết bề ngang. Thứ bị giới hạn là ĐỘ DÀI DÒNG CHỮ
+     (--measure), không phải khung layout — chỗ thừa thành cột, không thành lề. */
+  --content-max: 100%;
+  --sidebar-w: 0px;
+  /* Chiều cao thanh điều hướng đáy — 0 khi đã có sidebar. */
+  --bottom-nav-h: 68px;
+  /* Bề ngang tối thiểu của một thẻ trong lưới lựa chọn. */
+  --card-min: 150px;
+  /* Trần độ dài dòng chữ để mắt không phải quét quá xa. */
+  --measure: 68ch;
+
+  /* hình khối */
+  --r-chip: 8px;
+  --r: 14px;
+  --r-lg: 22px;
+  --r-pill: 99px;
+  --sh-1: 0 1px 2px rgb(22 36 29 / 6%);
+  --sh-2: 0 4px 14px rgb(22 36 29 / 10%);
+  --sh-brand: 0 10px 30px rgb(29 122 85 / 28%);
+  --ring: 0 0 0 3px rgb(29 122 85 / 32%);
+  --ring-danger: 0 0 0 3px rgb(180 52 43 / 32%);
+
+  /* vùng chạm */
+  --tap: 44px;
+  --tap-lg: 52px;
+
+  /* chuyển động */
+  --dur-1: 120ms;
+  --dur-2: 200ms;
+  --dur-3: 320ms;
+  --ease: cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+/* Máy tính bảng / điện thoại nằm ngang: rộng hơn nhưng vẫn dùng thanh đáy. */
+@media (width >= 768px) {
+  :root {
+    --gutter: 32px;
+    --card-min: 180px;
+  }
+}
+
+/* Sidebar thay thanh đáy. Nội dung vẫn một cột — chưa đủ chỗ cho hai cột. */
+@media (width >= 1024px) {
+  :root {
+    --page-y: 30px;
+    --page-y-end: 40px;
+    --sidebar-w: 248px;
+    --bottom-nav-h: 0px;
+  }
+}
+
+/* Đủ chỗ thật cho wizard hai cột và lưới sân × giờ. */
+@media (width >= 1280px) {
+  :root {
+    --gutter: 40px;
+    --sidebar-w: 264px;
+    --card-min: 210px;
+  }
+}
+
+/* Màn hình rộng: nới lề thở, nội dung vẫn trải hết. */
+@media (width >= 1600px) {
+  :root {
+    --gutter: 48px;
+    --sidebar-w: 296px;
+    --card-min: 230px;
+  }
+}
+
+@media (width >= 2000px) {
+  :root {
+    --gutter: 64px;
+    --sidebar-w: 320px;
+    --card-min: 260px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-1: 0ms;
+    --dur-2: 0ms;
+    --dur-3: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* Chế độ canh đêm — không phải dark mode toàn app, mà là một trạng thái.
+   Chỉ khu vực mang .night mới đảo bảng màu (xem RuntimeContext.nightWatch).
+
+   Các "đảo tối" nằm giữa giao diện sáng (thẻ lượt đang canh ở sidebar, thanh
+   trạng thái, vòng đồng hồ) cũng phải đổi phạm vi token — nếu không, component
+   thả vào đó sẽ đọc màu chữ của chế độ sáng và thành chữ tối trên nền tối. */
+.night,
+.sidebar__live,
+.statusbar,
+.ring {
+  --bg: var(--night-bg);
+  --surface: var(--night-surface);
+  --surface-sunk: var(--night-raise);
+  --ink: var(--night-ink);
+  --ink-2: #c7d0e0;
+  --ink-3: var(--night-ink-3);
+  --ink-4: #6d7b95;
+  --border: var(--night-border);
+  --border-strong: #7c93c9;
+  --brand: var(--lamp);
+  --brand-press: #d99f30;
+  /* Trắng trên hổ phách chỉ 1.78:1 — chữ trên nền brand phải là màu tối. */
+  --on-brand: #2a1c04;
+  /* Cả hai phải SÁNG hơn --night-bg, nếu không nền nhấn lại tối hơn nền chính. */
+  --brand-tint: #2c3a5c;
+  --brand-wash: #1e2b49;
+  --ok: var(--night-ok);
+  --ok-tint: #16301f;
+  --attn-tint: #2c2314;
+  --danger-tint: #331a18;
+  --ring: 0 0 0 3px rgb(244 184 74 / 32%);
+  --sh-1: none;
+  --sh-2: 0 4px 14px rgb(0 0 0 / 35%);
+}
+
+/* Dark theme toàn app — bật/tắt bằng nút, lưu ở localStorage.
+   Khác với .night (trạng thái canh đêm, brand hoá hổ phách): ở đây brand vẫn
+   là xanh, chỉ sáng lên để đủ tương phản trên nền tối.
+   Kiểm định: ink 14.7:1 · ink-3 6.9:1 · brand vs surface 6.7:1
+   · chữ trên brand 7.3:1 · viền 3.8:1 (>=3 cho ranh giới). */
+:root[data-theme="dark"] {
+  --bg: #141a24;
+  --surface: #1e2530;
+  --surface-sunk: #191f2a;
+  --ink: #e8ecf2;
+  --ink-2: #c4ccd8;
+  --ink-3: #9aa4b4;
+  --ink-4: #6f7b8c;
+  --border: #68768a;
+  --border-strong: #8b98aa;
+  --brand: #4fbe8b;
+  --brand-press: #6ed4a4;
+  --on-brand: #0d2019;
+  --brand-tint: #23402f;
+  --brand-wash: #1b2a22;
+  --info: #7fb0e0;
+  --info-tint: #1c2937;
+  --attn: #e0a86a;
+  --attn-tint: #2e2416;
+  --danger: #f08d84;
+  --danger-tint: #33201e;
+  --ok: #4fbe8b;
+  --ok-tint: #23402f;
+  --sh-1: none;
+  --sh-2: 0 4px 14px rgb(0 0 0 / 40%);
+  --ring: 0 0 0 3px rgb(79 190 139 / 32%);
+}
+
+/* Ảnh tiện ích từ API là icon đen trên nền trắng — trên nền tối phải dịu đi. */
+:root[data-theme="dark"] .util-card__media img {
+  filter: invert(1) hue-rotate(180deg) brightness(1.1);
+}

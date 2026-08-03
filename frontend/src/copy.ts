@@ -1,0 +1,99 @@
+/* Microcopy tập trung — bảng "trước / sau" của Giai đoạn 4.
+   Nguyên tắc: nói việc chứ không nói trạng thái nội bộ; mọi tin xấu kèm việc nên làm;
+   danh xưng thống nhất là "bạn" (quyết định cho bản chạy thật, thay cho "cô" trong bản thiết kế),
+   hoặc bỏ hẳn chủ ngữ khi câu vẫn tự nhiên. */
+
+export const PRODUCT_NAME = "CourtKeeper";
+export type JobState =
+  | "scheduled"
+  | "retry_wait"
+  | "running"
+  | "submitting"
+  | "succeeded"
+  | "cancelled"
+  | "failed"
+  | "manual_review";
+
+export type StateTone = "wait" | "live" | "danger" | "ok" | "neutral" | "bad" | "attn";
+
+export type StateCopy = {
+  /** Nhãn ngắn cho badge — luôn đi kèm icon riêng về hình dạng. */
+  label: string;
+  /** Câu tường thuật đầy đủ. */
+  detail: string;
+  tone: StateTone;
+  /** Badge đặc (filled) để tách khỏi 6 trạng thái còn lại ngay từ ngoại vi thị giác. */
+  filled?: boolean;
+};
+
+export const STATE_COPY: Record<JobState, StateCopy> = {
+  scheduled: {
+    label: "Đã hẹn giờ",
+    detail: "Đã hẹn giờ, đang chờ đến giờ canh",
+    tone: "wait",
+  },
+  retry_wait: {
+    label: "Sẽ thử lại",
+    detail: "Sân chưa mở chỗ — vẫn đang thử",
+    tone: "wait",
+  },
+  running: {
+    label: "Đang kiểm tra chỗ",
+    detail: "Đang xem sân còn trống không",
+    tone: "live",
+  },
+  submitting: {
+    label: "Đang gửi yêu cầu",
+    detail: "Yêu cầu thật đã bay đi — không dừng được",
+    tone: "danger",
+    filled: true,
+  },
+  succeeded: {
+    label: "Đặt được rồi",
+    detail: "Đặt được rồi! Vé nằm trong app Vinhomes Resident",
+    tone: "ok",
+  },
+  cancelled: {
+    label: "Bạn đã dừng",
+    detail: "Bạn đã dừng lượt này, chưa gửi yêu cầu nào",
+    tone: "neutral",
+  },
+  failed: {
+    label: "Không đặt được",
+    detail: "Hết chỗ trước khi tới lượt mình",
+    tone: "bad",
+  },
+  manual_review: {
+    label: "Cần bạn kiểm tra",
+    detail: "Mở app Vinhomes Resident xem đã có vé chưa",
+    tone: "attn",
+    filled: true,
+  },
+};
+
+export function stateCopy(state: string): StateCopy {
+  return (
+    STATE_COPY[state as JobState] ?? {
+      label: state,
+      detail: "Trạng thái không xác định",
+      tone: "neutral",
+    }
+  );
+}
+
+/** Các trạng thái còn "sống" — khoá việc tạo lượt mới. */
+export const ACTIVE_STATES: string[] = [
+  "scheduled",
+  "retry_wait",
+  "running",
+  "submitting",
+];
+
+export function isActiveState(state: string): boolean {
+  return ACTIVE_STATES.includes(state);
+}
+
+/** Sau khi bắt đầu gửi thì không dừng được nữa. */
+export function isStoppable(state: string): boolean {
+  return isActiveState(state) && state !== "submitting";
+}
