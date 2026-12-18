@@ -4,7 +4,19 @@ import { Link } from "wouter";
 import { api } from "../api";
 import { ErrorNotice } from "../components/ErrorNotice";
 import { Alert, EmptyState, Skeleton, SkeletonCards, Toast } from "../components/Feedback";
-import { isStoppable, stateCopy } from "../copy";
+import {
+  CANDIDATES_TITLE,
+  COURT_AUTO_DETAIL,
+  COURT_AUTO_SUMMARY,
+  COURT_AUTO_TITLE,
+  MAX_SLOTS,
+  PRIORITY_MARKS,
+  SLOT_LIMIT_HINT,
+  SLOT_PRIORITY_HINT,
+  SLOT_PRIORITY_TITLE,
+  isStoppable,
+  stateCopy,
+} from "../copy";
 import { Icons } from "../icons";
 import { useRuntime } from "../RuntimeContext";
 import type { BookingConfig, Place, TicketInfo, TimeSlot, Utility } from "../types";
@@ -34,7 +46,14 @@ const EMPTY_CONFIG: BookingConfig = {
   place_utility_id: null,
   resident_ticket: 4,
   countdown_seconds: 3,
+  time_constraint_ids: [],
+  place_mode: "exact",
 };
+
+/** Mọi thay đổi khung giờ đều đi qua đây để `time_constraint_id` luôn là khung ①. */
+function withSlots(ids: number[]): Pick<BookingConfig, "time_constraint_ids" | "time_constraint_id"> {
+  return { time_constraint_ids: ids, time_constraint_id: ids[0] ?? null };
+}
 
 const RETRY_PRESETS = [
   { value: 1, label: "1s", note: "rủi ro" },
@@ -109,28 +128,34 @@ export default function BookingPage() {
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
+  const [slotHint, setSlotHint] = useState("");
 
   const locked = Boolean(activeJob) || Boolean(manualReviewJob);
   const selectedUtility = utilities.find((item) => item.id === config.utility_id);
-  const selectedSlot = slots.find((item) => item.id === config.time_constraint_id);
+  const selectedSlot = slots.find((item) => item.id === config.time_constraint_ids[0]);
+  const selectedSlots = config.time_constraint_ids
+    .map((id) => slots.find((item) => item.id === id))
+    .filter((item): item is TimeSlot => Boolean(item));
   const selectedPlace = places.find((item) => item.id === config.place_id);
+  const autoCourt = config.place_mode === "auto";
+  const courtChosen = autoCourt || Boolean(config.place_id && config.place_utility_id);
   const dirty = JSON.stringify(config) !== JSON.stringify(saved);
   const complete = Boolean(
-    config.booking_date &&
-      config.utility_id &&
-      config.time_constraint_id &&
-      config.place_id &&
-      config.place_utility_id,
+    config.booking_date && config.utility_id && config.time_constraint_ids.length && courtChosen,
   );
   const ready = Boolean(
-    complete && selectedUtility && selectedSlot && selectedPlace && ticketInfo?.available !== false,
+    complete &&
+      selectedUtility &&
+      selectedSlots.length === config.time_constraint_ids.length &&
+      (autoCourt || selectedPlace) &&
+      ticketInfo?.available !== false,
   );
 
   const doneCount = [
     Boolean(config.booking_date),
     Boolean(config.utility_id),
-    Boolean(config.time_constraint_id),
-    Boolean(config.place_id),
+    config.time_constraint_ids.length > 0,
+    courtChosen,
     ready,
   ].filter(Boolean).length;
 
@@ -150,10 +175,11 @@ export default function BookingPage() {
                 ...(nextConfig.utility_id === utilityParam
                   ? {}
                   : {
-                      time_constraint_id: null,
+                      ...withSlots([]),
                       classify_id: null,
                       place_id: null,
                       place_utility_id: null,
+                      place_mode: "exact" as const,
                     }),
               }
             : nextConfig;
@@ -244,10 +270,11 @@ export default function BookingPage() {
     patch(
       {
         booking_date: inputDateToApi(value),
-        time_constraint_id: null,
+        ...withSlots([]),
         classify_id: null,
         place_id: null,
         place_utility_id: null,
+        place_mode: "exact",
       },
       config.time_constraint_id
         ? "Đổi ngày nên các lựa chọn sau đã xoá. Mỗi ngày có khung giờ và sân trống khác nhau, bạn chọn lại giúp nhé."
@@ -260,28 +287,59 @@ export default function BookingPage() {
     patch(
       {
         utility_id: id,
-        time_constraint_id: null,
+        ...withSlots([]),
         classify_id: null,
         place_id: null,
         place_utility_id: null,
+        place_mode: "exact",
       },
       config.time_constraint_id ? "Đổi tiện ích nên khung giờ và sân đã chọn được xoá." : "",
     );
     if (!isDesktop) setStep(3);
   }
 
-  function chooseSlot(id: number) {
+  /** Đổi danh sách khung giờ; đổi khung ① thì sân cụ thể đã chọn không còn đúng nữa. */
+  function applySlots(ids: number[]) {
+    const firstChanged = ids[0] !== config.time_constraint_ids[0];
     patch({
-      time_constraint_id: id,
+      ...withSlots(ids),
       classify_id: null,
-      place_id: null,
-      place_utility_id: null,
+      ...(firstChanged ? { place_id: null, place_utility_id: null } : {}),
     });
-    if (!isDesktop) setStep(4);
+  }
+
+  function toggleSlot(id: number) {
+    const ids = config.time_constraint_ids;
+    if (ids.includes(id)) {
+      setSlotHint("");
+      applySlots(ids.filter((item) => item !== id));
+      return;
+    }
+    if (ids.length >= MAX_SLOTS) {
+      setSlotHint(SLOT_LIMIT_HINT);
+      return;
+    }
+    setSlotHint("");
+    applySlots([...ids, id]);
+  }
+
+  function moveSlot(id: number, delta: -1 | 1) {
+    const ids = [...config.time_constraint_ids];
+    const from = ids.indexOf(id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    [ids[from], ids[to]] = [ids[to], ids[from]];
+    applySlots(ids);
+  }
+
+  function chooseAutoCourt() {
+    patch({ place_mode: "auto", place_id: null, place_utility_id: null });
+    if (!isDesktop) setStep(5);
   }
 
   function choosePlace(place: Place) {
     patch({
+      place_mode: "exact",
       place_id: place.id,
       place_utility_id: place.place_utility_id ?? null,
     });
@@ -367,6 +425,19 @@ export default function BookingPage() {
           <p className="t-sm">
             {blocking.resident_ticket} vé cư dân · đã kiểm tra {blocking.attempt_count} lần
           </p>
+          {blocking.candidates.length > 0 && (
+            <div className="candidate-list">
+              <p className="t-label">{CANDIDATES_TITLE}</p>
+              <ol>
+                {blocking.candidates.map((candidate, index) => (
+                  <li key={`${candidate.time_constraint_id}-${candidate.place_id}`}>
+                    <span className="candidate-list__num">{index + 1}</span>
+                    {candidate.slot_label} · {candidate.place_name}
+                  </li>
+                ))}
+              </ol>
+            </div>
+          )}
           <div className="answer__actions">
             <Link className="btn btn-primary" href={isReview ? "/history" : "/dashboard"}>
               {isReview ? "Xử lý việc kiểm tra" : "Xem lượt đang chạy"}
@@ -422,13 +493,21 @@ export default function BookingPage() {
         </div>
         <div className="kv__row">
           <dt>Khung giờ</dt>
-          <dd className={selectedSlot ? "" : "is-missing"}>
-            {selectedSlot ? slotLabel(selectedSlot) : "Chưa chọn"}
+          <dd className={selectedSlots.length ? "" : "is-missing"}>
+            {selectedSlots.length
+              ? selectedSlots
+                  .map((slot, index) =>
+                    selectedSlots.length > 1 ? `${PRIORITY_MARKS[index]} ${slotLabel(slot)}` : slotLabel(slot),
+                  )
+                  .join(" · ")
+              : "Chưa chọn"}
           </dd>
         </div>
         <div className="kv__row">
           <dt>Sân</dt>
-          <dd className={selectedPlace ? "" : "is-missing"}>{selectedPlace?.name || "Chưa chọn"}</dd>
+          <dd className={courtChosen ? "" : "is-missing"}>
+            {autoCourt ? COURT_AUTO_SUMMARY : selectedPlace?.name || "Chưa chọn"}
+          </dd>
         </div>
         <div className="kv__row">
           <dt>Số vé</dt>
@@ -708,12 +787,13 @@ export default function BookingPage() {
               }`}
             >
               <StepHead
-                done={Boolean(config.time_constraint_id)}
+                done={config.time_constraint_ids.length > 0}
                 index={3}
                 onEdit={() => setStep(3)}
                 title="Khung giờ"
               />
               <p className="step-card__q">Khung giờ nào?</p>
+              <p className="step-card__hint">{SLOT_PRIORITY_HINT}</p>
               {stageLoading === "slots" ? (
                 <>
                   <p className="step-card__hint">Đang hỏi Vinhomes Resident giờ nào còn trống…</p>
@@ -729,29 +809,80 @@ export default function BookingPage() {
                   </p>
                   <div className="slot-chips">
                     {slots.map((slot) => {
-                      const selected = config.time_constraint_id === slot.id;
+                      const rank = config.time_constraint_ids.indexOf(slot.id);
+                      const selected = rank >= 0;
                       return (
                         <button
                           aria-pressed={selected}
                           className={`slot-chip${selected ? " is-selected" : ""}${
                             slot.is_full ? " is-full" : ""
                           }`}
-                          disabled={slot.is_full}
+                          disabled={slot.is_full && !selected}
                           key={slot.id}
-                          onClick={() => chooseSlot(slot.id)}
+                          onClick={() => toggleSlot(slot.id)}
                           type="button"
                         >
                           <strong>
+                            {selected && <span className="slot-chip__rank">{PRIORITY_MARKS[rank]}</span>}
                             {slotLabel(slot)}
-                            {selected ? " ✓" : ""}
                           </strong>
                           <small>
-                            {slot.is_full ? "hết chỗ" : selected ? "đã chọn" : "còn chỗ"}
+                            {slot.is_full
+                              ? "hết chỗ"
+                              : selected
+                                ? rank === 0
+                                  ? "ưu tiên nhất"
+                                  : "dự phòng"
+                                : "còn chỗ"}
                           </small>
                         </button>
                       );
                     })}
                   </div>
+                  {slotHint && (
+                    <p className="step-card__hint" role="status">
+                      {slotHint}
+                    </p>
+                  )}
+                  {selectedSlots.length > 1 && (
+                    <div className="priority-list" aria-label={SLOT_PRIORITY_TITLE}>
+                      <p className="t-label">{SLOT_PRIORITY_TITLE}</p>
+                      <ol>
+                        {selectedSlots.map((slot, index) => (
+                          <li className="priority-list__row" key={slot.id}>
+                            <span className="priority-list__rank">{PRIORITY_MARKS[index]}</span>
+                            <span className="priority-list__label">{slotLabel(slot)}</span>
+                            <button
+                              aria-label={`Đưa ${slotLabel(slot)} lên trên`}
+                              className="btn btn-secondary priority-list__btn"
+                              disabled={index === 0}
+                              onClick={() => moveSlot(slot.id, -1)}
+                              type="button"
+                            >
+                              Lên
+                            </button>
+                            <button
+                              aria-label={`Đưa ${slotLabel(slot)} xuống dưới`}
+                              className="btn btn-secondary priority-list__btn"
+                              disabled={index === selectedSlots.length - 1}
+                              onClick={() => moveSlot(slot.id, 1)}
+                              type="button"
+                            >
+                              Xuống
+                            </button>
+                            <button
+                              aria-label={`Bỏ ${slotLabel(slot)}`}
+                              className="btn btn-secondary priority-list__btn"
+                              onClick={() => toggleSlot(slot.id)}
+                              type="button"
+                            >
+                              Bỏ
+                            </button>
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
                 </>
               ) : (
                 <EmptyState
@@ -774,12 +905,7 @@ export default function BookingPage() {
                 !config.time_constraint_id ? " step-card--locked" : ""
               }`}
             >
-              <StepHead
-                done={Boolean(config.place_id)}
-                index={4}
-                onEdit={() => setStep(4)}
-                title="Sân cụ thể"
-              />
+              <StepHead done={courtChosen} index={4} onEdit={() => setStep(4)} title="Sân cụ thể" />
               <p className="step-card__q">Sân nào?</p>
               <div className="step-card__body">
                 {stageLoading === "places" ? (
@@ -794,8 +920,24 @@ export default function BookingPage() {
                       </p>
                     )}
                     <div className="choice-grid choice-grid--list">
+                      <button
+                        aria-pressed={autoCourt}
+                        className={`choice-card choice-card--auto${autoCourt ? " is-selected" : ""}`}
+                        onClick={chooseAutoCourt}
+                        type="button"
+                      >
+                        {autoCourt && (
+                          <span className="choice-card__tick">
+                            <Icons.Check />
+                          </span>
+                        )}
+                        <span className="choice-card__body">
+                          <span className="choice-card__title">{COURT_AUTO_TITLE}</span>
+                          <span className="choice-card__meta">{COURT_AUTO_DETAIL}</span>
+                        </span>
+                      </button>
                       {places.map((place) => {
-                        const selected = config.place_id === place.id;
+                        const selected = !autoCourt && config.place_id === place.id;
                         return (
                           <button
                             aria-pressed={selected}
@@ -837,7 +979,7 @@ export default function BookingPage() {
           {showStep(5) && (
             <section
               className={`step-card${step === 5 && !isDesktop ? " step-card--current" : ""}${
-                !config.place_id ? " step-card--locked" : ""
+                !courtChosen ? " step-card--locked" : ""
               }`}
             >
               <StepHead done={ready} index={5} onEdit={() => setStep(5)} title="Số vé & nâng cao" />

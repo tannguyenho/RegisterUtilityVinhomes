@@ -18,6 +18,20 @@ export type BookingConfig = {
   place_utility_id: number | null;
   resident_ticket: number;
   countdown_seconds: number;
+  /** Khung giờ theo thứ tự ưu tiên; phần tử đầu trùng `time_constraint_id`. */
+  time_constraint_ids: number[];
+  /** "auto": thử mọi sân theo thứ tự Vinhomes — chỉ bật khi người dùng chạm chọn. */
+  place_mode: "exact" | "auto";
+};
+
+/** Một cặp khung giờ × sân được chụp lúc hẹn giờ, gửi theo đúng thứ tự. */
+export type BookingCandidate = {
+  time_constraint_id: number;
+  slot_label: string;
+  from_time: number;
+  place_id: number;
+  place_utility_id: number | null;
+  place_name: string;
 };
 
 export type Category = {
@@ -79,14 +93,18 @@ export type BookingJob = {
   utility_id: number;
   time_constraint_id: number;
   classify_id: number | null;
-  place_id: number;
-  place_utility_id: number;
+  place_id: number | null;
+  place_utility_id: number | null;
   resident_ticket: number;
   scheduled_for: string;
   next_attempt_at: string | null;
   attempt_count: number;
   cancel_requested: boolean;
   created_at: string;
+  time_constraint_ids: number[];
+  place_mode: "exact" | "auto";
+  candidates: BookingCandidate[];
+  submission_count: number;
 };
 
 export type LogEntry = {

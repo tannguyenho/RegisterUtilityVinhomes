@@ -869,6 +869,81 @@ code,
   font-weight: 600;
 }
 
+.slot-chip__rank {
+  margin-right: 6px;
+  font-family: var(--font);
+}
+
+/* Thứ tự ưu tiên khung giờ: số thứ tự là chữ, không chỉ là màu. */
+.priority-list {
+  margin-top: 16px;
+}
+
+.priority-list ol,
+.candidate-list ol {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.priority-list__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+
+.priority-list__rank {
+  font-size: var(--fs-body-lg);
+  font-weight: 600;
+  color: var(--brand-press);
+}
+
+.priority-list__label {
+  flex: 1 1 120px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+
+.priority-list__btn {
+  min-height: var(--tap);
+  min-width: var(--tap);
+  padding: 0 12px;
+}
+
+.choice-card--auto {
+  border-style: dashed;
+}
+
+.choice-card--auto.is-selected {
+  border-style: solid;
+}
+
+.candidate-list {
+  margin-top: 14px;
+}
+
+.candidate-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: var(--fs-sm);
+  color: var(--ink-2);
+}
+
+.candidate-list__num {
+  min-width: 1.6em;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
 .only-one-note {
   padding: 12px 14px;
   border: 1px solid var(--attn);

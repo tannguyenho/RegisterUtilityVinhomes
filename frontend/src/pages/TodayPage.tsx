@@ -145,6 +145,26 @@ function LiveAnswer({ job }: { job: BookingJob }) {
             <dt>Ngày chơi</dt>
             <dd>{viApiDate(job.booking_date)}</dd>
           </div>
+          {job.candidates.length > 0 && (
+            <>
+              <div className="kv__row">
+                <dt>Khung giờ</dt>
+                <dd>
+                  {job.candidates[0].slot_label}
+                  {job.time_constraint_ids.length > 1 &&
+                    ` · +${job.time_constraint_ids.length - 1} khung dự phòng`}
+                </dd>
+              </div>
+              <div className="kv__row">
+                <dt>Chọn sân</dt>
+                <dd>
+                  {job.place_mode === "auto"
+                    ? `Tự động · ${job.candidates.length} lượt thử`
+                    : job.candidates[0].place_name}
+                </dd>
+              </div>
+            </>
+          )}
           <div className="kv__row">
             <dt>Số vé</dt>
             <dd>{job.resident_ticket} vé cư dân</dd>

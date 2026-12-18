@@ -99,3 +99,17 @@ export function isActiveState(state: string): boolean {
 export function isStoppable(state: string): boolean {
   return isActiveState(state) && state !== "submitting";
 }
+
+/* ---- Nhiều khung giờ & sân tự động ---- */
+export const MAX_SLOTS = 5;
+/** Số thứ tự ưu tiên — hiện bằng chữ số, không chỉ bằng màu. */
+export const PRIORITY_MARKS = ["①", "②", "③", "④", "⑤"];
+export const SLOT_PRIORITY_TITLE = "Thứ tự ưu tiên";
+export const SLOT_PRIORITY_HINT =
+  "Hết sân ở khung trên thì tự chuyển sang khung dưới. Chạm thêm khung giờ để làm dự phòng.";
+export const SLOT_LIMIT_HINT = `Chọn tối đa ${MAX_SLOTS} khung giờ.`;
+export const COURT_AUTO_TITLE = "Tự động — sân nào còn trống";
+export const COURT_AUTO_DETAIL =
+  "Gửi lần lượt theo thứ tự Vinhomes; bị từ chối thì chuyển ngay sân khác.";
+export const COURT_AUTO_SUMMARY = "Tự động (mọi sân, theo thứ tự Vinhomes)";
+export const CANDIDATES_TITLE = "Sẽ thử lần lượt";
