@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import requests
 from pydantic import ValidationError
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -24,6 +24,7 @@ from backend.candidates import CandidateError, build_candidates  # noqa: E402
 from backend.vinhomes_client import (  # noqa: E402
     AuthenticationError,
     BookingRejectedError,
+    PreparedBooking,
     UpstreamStatusError,
     UnknownSubmissionError,
     VinhomesClient,
@@ -308,6 +309,249 @@ class CandidateBuilderTests(unittest.TestCase):
         client = self._client([_slot(8, 2_000), _slot(7, 1_000)], {8: [], 7: []})
         with self.assertRaises(CandidateError):
             build_candidates(client, self._config())
+
+
+SUCCESS = {"response": {"code": None, "message": None, "error": None, "data": {}}}
+
+
+def _cand(tcid: int, place_id: int, name: str) -> dict:
+    return {"time_constraint_id": tcid, "slot_label": f"slot {tcid}", "from_time": 1_000 * tcid,
+            "place_id": place_id, "place_utility_id": place_id - 318, "place_name": name}
+
+
+class CandidateRunTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from backend import job_runner
+        from backend.db_models import BookingJob, JobLog, ProviderAccount
+
+        self.job_runner = job_runner
+        self.BookingJob = BookingJob
+        self.JobLog = JobLog
+        self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        patcher = patch.object(job_runner, "SessionLocal", self.Session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        pause = patch.object(job_runner, "ROUND_PAUSE_SECONDS", 0.01)
+        pause.start()
+        self.addCleanup(pause.stop)
+        self.addCleanup(self.engine.dispose)
+        with self.Session() as db:
+            db.add(User(id=1, upstream_subject="1"))
+            db.add(ProviderAccount(id=1, user_id=1, username_hash="h"))
+            db.commit()
+        self.runner = job_runner.JobRunner()
+
+    def _job(self, candidates: list[dict], *, started_ago: float = 0.0, outcomes: list[str] | None = None) -> int:
+        from datetime import timedelta
+
+        from backend.db_models import utc_now
+
+        at = utc_now() - timedelta(seconds=started_ago)
+        with self.Session() as db:
+            job = self.BookingJob(
+                user_id=1, account_id=1, idempotency_key=f"k{len(candidates)}{started_ago}", state="scheduled",
+                booking_date="19/12/2026 00:00:00", start_time="08:30:00", utility_id=3,
+                time_constraint_id=candidates[0]["time_constraint_id"] if candidates else 8,
+                place_id=None, place_utility_id=None, resident_ticket=4, retry_interval_seconds=3,
+                scheduled_for=at, next_attempt_at=at, retry_deadline=at + timedelta(hours=2),
+                time_constraint_ids=json.dumps(sorted({c["time_constraint_id"] for c in candidates})),
+                place_mode="auto", candidates=json.dumps(candidates),
+                candidate_outcomes=json.dumps(outcomes) if outcomes else None,
+            )
+            db.add(job)
+            db.commit()
+            return job.id
+
+    def _get(self, job_id: int):
+        with self.Session() as db:
+            return db.get(self.BookingJob, job_id)
+
+    def _logs(self, job_id: int) -> list[str]:
+        with self.Session() as db:
+            return [row.message for row in db.scalars(select(self.JobLog).where(self.JobLog.job_id == job_id))]
+
+    def _run(self, job_id: int, client: Mock) -> None:
+        self.assertEqual(self.runner._claim_due_job(), job_id)
+        with patch.object(self.job_runner, "account_client", return_value=client):
+            self.job_runner.JobRunner._execute(self.runner, job_id)
+
+    @staticmethod
+    def _client(outcomes: list, places=None) -> Mock:
+        """``outcomes``: per POST, either an exception to raise or a result to return."""
+        client = Mock(spec=VinhomesClient)
+        sent: list[PreparedBooking] = []
+        queue = list(outcomes)
+
+        def submit(prepared, before_submit=None):
+            if before_submit:
+                before_submit()
+            sent.append(prepared)
+            outcome = queue.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return {**outcome, "selection": dict(prepared.selection)}
+
+        client.submit_booking.side_effect = submit
+        client.sent = sent
+        if isinstance(places, BaseException):
+            client.places.side_effect = places
+        elif callable(places):
+            client.places.side_effect = places
+        else:
+            client.places.return_value = places or []
+        return client
+
+    @staticmethod
+    def _rejected(message: str = "Sân đã được đặt") -> BookingRejectedError:
+        return BookingRejectedError(400, "BOOKED", message)
+
+    def test_no_read_happens_before_the_first_post(self) -> None:
+        job_id = self._job([_cand(8, 1153, "Tennis 01")])
+        client = self._client([SUCCESS])
+        self._run(job_id, client)
+        for name in ("booking_times", "classifies", "places", "ticket_info", "prepare_booking", "book"):
+            getattr(client, name).assert_not_called()
+        self.assertEqual(self._get(job_id).state, "succeeded")
+        payload = client.sent[0].payload["bookingRequests"][0]
+        self.assertEqual((payload["placeId"], payload["timeConstraintId"], payload["utilityId"]), (1153, 8, 3))
+
+    def test_rejection_moves_straight_to_next_court(self) -> None:
+        job_id = self._job([_cand(8, 1153, "Tennis 01"), _cand(8, 1155, "Tennis 02")])
+        client = self._client([self._rejected(), SUCCESS])
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(job.state, "succeeded")
+        self.assertEqual(len(client.sent), 2)
+        self.assertEqual(json.loads(job.result_json)["selection"]["placeId"], 1155)
+        client.places.assert_not_called()
+        logs = self._logs(job_id)
+        self.assertTrue(any("Sân đã được đặt" in m and "Tennis 02" in m for m in logs))
+        self.assertEqual(job.submission_count, 2)
+
+    def test_next_slot_is_tried_after_the_first_slot_runs_out(self) -> None:
+        job_id = self._job([_cand(8, 1153, "Tennis 01"), _cand(7, 1160, "Tennis 05")])
+        client = self._client([self._rejected(), SUCCESS])
+        self._run(job_id, client)
+        selection = json.loads(self._get(job_id).result_json)["selection"]
+        self.assertEqual((selection["timeConstraintId"], selection["placeId"]), (7, 1160))
+
+    def test_all_taken_fails_without_new_round(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B")])
+        full = [_place(1153, "A", full=True), _place(1155, "B", full=True)]
+        client = self._client([self._rejected(), self._rejected()], places=full)
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(len(client.sent), 2)
+        self.assertIn("Tried every court", job.result_message)
+        self.assertEqual(json.loads(job.candidate_outcomes), ["taken", "taken"])
+        client.places.assert_called_once_with(3, None, 8_000, 8)
+
+    def test_court_missing_from_the_reread_counts_as_taken(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A")])
+        client = self._client([self._rejected()], places=[])
+        self._run(job_id, client)
+        self.assertEqual(self._get(job_id).state, "failed")
+        self.assertEqual(len(client.sent), 1)
+
+    def test_still_free_inside_grace_starts_new_round_then_succeeds(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B")])
+        free = [_place(1153, "A"), _place(1155, "B")]
+        client = self._client([self._rejected("Chưa đến giờ"), self._rejected("Chưa đến giờ"), SUCCESS], places=free)
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(job.state, "succeeded")
+        self.assertEqual(len(client.sent), 3)
+        self.assertEqual(json.loads(job.result_json)["selection"]["placeId"], 1153)
+
+    def test_still_free_after_grace_fails_with_reason(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A")], started_ago=61)
+        client = self._client([self._rejected("Căn hộ đã hết lượt đặt")], places=[_place(1153, "A")])
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(len(client.sent), 1)
+        self.assertIn("Căn hộ đã hết lượt đặt", job.result_message)
+
+    def test_unreadable_classification_counts_as_unclear(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A")])
+        client = self._client([self._rejected(), SUCCESS], places=UpstreamStatusError("HTTP 400", 400))
+        self._run(job_id, client)
+        self.assertEqual(self._get(job_id).state, "succeeded")
+        self.assertEqual(len(client.sent), 2)
+
+    def test_ambiguous_second_post_goes_to_manual_review(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B"), _cand(8, 1152, "C")])
+        client = self._client([self._rejected(), UnknownSubmissionError("timeout")])
+        self._run(job_id, client)
+        self.assertEqual(self._get(job_id).state, "manual_review")
+        self.assertEqual(len(client.sent), 2)
+
+    def test_non_success_envelope_goes_to_manual_review(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B")])
+        odd = {"response": {"code": "500", "message": "?", "error": "x", "data": None}}
+        client = self._client([odd])
+        self._run(job_id, client)
+        self.assertEqual(self._get(job_id).state, "manual_review")
+        self.assertEqual(len(client.sent), 1)
+
+    def test_stop_between_posts_sends_no_more(self) -> None:
+        from backend.db_models import utc_now
+
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B")])
+        client = self._client([self._rejected(), SUCCESS])
+        original = client.submit_booking.side_effect
+
+        def submit_then_stop(prepared, before_submit=None):
+            try:
+                return original(prepared, before_submit)
+            finally:
+                with self.Session() as db:
+                    db.get(self.BookingJob, job_id).cancel_requested_at = utc_now()
+                    db.commit()
+
+        client.submit_booking.side_effect = submit_then_stop
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(job.state, "cancelled")
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(job.result_message, "Stopped after a rejected attempt; no further request sent.")
+        self.assertEqual(self._logs(job_id).count("Stopped after a rejected attempt; no further request sent."), 1)
+
+    def test_submission_cap_is_enforced(self) -> None:
+        candidates = [_cand(8, 2000 + i, f"Court {i}") for i in range(25)]
+        job_id = self._job(candidates)
+        client = self._client([self._rejected()] * 25)
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(len(client.sent), 20)
+        self.assertEqual(job.state, "failed")
+        self.assertIn("20", job.result_message)
+
+    def test_recovered_job_skips_taken_candidates(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B")], outcomes=["taken", "pending"])
+        client = self._client([SUCCESS])
+        self._run(job_id, client)
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(client.sent[0].payload["bookingRequests"][0]["placeId"], 1155)
+
+    def test_job_waits_for_the_opening_instant(self) -> None:
+        from datetime import timedelta, timezone as tz
+
+        from backend.db_models import utc_now
+
+        job_id = self._job([_cand(8, 1153, "A")], started_ago=-0.4)
+        fire_at = self._get(job_id).next_attempt_at.replace(tzinfo=tz.utc)
+        stamps: list = []
+        client = self._client([SUCCESS])
+        original = client.submit_booking.side_effect
+        client.submit_booking.side_effect = lambda prepared, before_submit=None: (
+            stamps.append(utc_now()), original(prepared, before_submit))[1]
+        self._run(job_id, client)
+        self.assertGreaterEqual(stamps[0], fire_at - timedelta(milliseconds=1))
+        self.assertEqual(self._get(job_id).state, "succeeded")
 
 
 if __name__ == "__main__":

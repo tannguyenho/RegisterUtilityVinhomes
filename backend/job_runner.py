@@ -12,12 +12,14 @@ from sqlalchemy import and_, or_, select, update
 from backend.auth import account_client
 from backend.database import SessionLocal
 from backend.db_models import BookingJob, JobLog, ProviderAccount, utc_now
-from backend.models import BookingConfig
+from backend.models import BookingCandidate, BookingConfig
 from backend.vinhomes_client import (
     AuthenticationError,
     BookingCancelledError,
     BookingError,
+    BookingRejectedError,
     PreparedBooking,
+    VinhomesClient,
     UnknownSubmissionError,
 )
 
@@ -29,6 +31,29 @@ LEASE_SECONDS = 300
 PREPARE_LEAD_SECONDS = max(0, min(120, int(os.getenv("BOOKING_PREPARE_LEAD_SECONDS", "45"))))
 # How often a waiting job re-reads the stop flag.
 CANCEL_POLL_SECONDS = 0.5
+# Jobs with a frozen candidate list send at most this many booking POSTs, one at a time,
+# each only after the previous one was explicitly rejected (HTTP 4xx).
+MAX_SUBMISSIONS = 20
+# Courts that still look free after a rejection are retried only this long after the
+# opening time (clock skew, or Vinhomes opening a few seconds late).
+GRACE_SECONDS = 60
+ROUND_PAUSE_SECONDS = 1.0
+
+
+def _fire_offset() -> timedelta:
+    try:
+        milliseconds = int(os.getenv("BOOKING_FIRE_OFFSET_MS", "0"))
+    except ValueError:
+        milliseconds = 0
+    return timedelta(milliseconds=max(-2000, min(2000, milliseconds)))
+
+
+FIRE_OFFSET = _fire_offset()
+STOPPED_AFTER_REJECTION = "Stopped after a rejected attempt; no further request sent."
+
+
+class CandidatesExhausted(Exception):
+    """No candidate is left to try; the job ends as failed without another request."""
 
 
 class WorkerStopping(Exception):
@@ -228,7 +253,13 @@ class JobRunner:
             try:
                 client = account_client(db, account)
                 gate = lambda: self._submission_gate(job_id)  # noqa: E731
-                if fire_at > utc_now():
+                if job.candidates:
+                    # Every ID was read when the job was armed: send at the opening
+                    # instant without any read in front of the first POST.
+                    db.commit()
+                    self._wait_until(job_id, fire_at + FIRE_OFFSET)
+                    result = self._run_candidates(job, client)
+                elif fire_at > utc_now():
                     result = self._prepare_then_fire(db, job, client, fire_at, gate)
                 else:
                     result = client.book(_config(job), before_submit=gate)
@@ -277,10 +308,17 @@ class JobRunner:
                 job.claimed_by = None
                 self._log(db, job, "error", job.result_message)
                 db.commit()
+            except CandidatesExhausted as exc:
+                db.refresh(job)
+                self._finish_error(db, job, str(exc), terminal=True)
             except BookingCancelledError:
                 db.refresh(job)
                 job.state = "cancelled"
-                job.result_message = "Cancelled before the booking request was submitted."
+                job.result_message = (
+                    STOPPED_AFTER_REJECTION
+                    if job.submission_count
+                    else "Cancelled before the booking request was submitted."
+                )
                 job.lease_until = None
                 job.claimed_by = None
                 self._log(db, job, "info", job.result_message)
@@ -339,6 +377,130 @@ class JobRunner:
         if prepared is not None:
             return client.submit_booking(prepared, before_submit=gate)
         return client.book(config, before_submit=gate)
+
+    def _run_candidates(self, job: BookingJob, client) -> dict[str, Any]:
+        """Send the frozen candidates in order until one is accepted.
+
+        A new POST starts only after the previous one was explicitly rejected (HTTP
+        4xx). Anything ambiguous propagates and ends the job in manual review.
+        """
+        candidates = [BookingCandidate(**item) for item in json.loads(job.candidates or "[]")]
+        outcomes: list[str] = json.loads(job.candidate_outcomes) if job.candidate_outcomes else []
+        if len(outcomes) != len(candidates):
+            outcomes = ["pending"] * len(candidates)
+        grace_until = _utc(job.scheduled_for) + FIRE_OFFSET + timedelta(seconds=GRACE_SECONDS)
+        last_reason: str | None = None
+        while True:
+            order = [index for index, outcome in enumerate(outcomes) if outcome in ("pending", "unclear")]
+            for position, index in enumerate(order):
+                candidate = candidates[index]
+                label = f"{candidate.slot_label} · {candidate.place_name}"
+                prepared = VinhomesClient.build_prepared(
+                    booking_date=job.booking_date,
+                    timezone_name=job.timezone,
+                    utility_id=job.utility_id,
+                    resident_ticket=job.resident_ticket,
+                    time_constraint_id=candidate.time_constraint_id,
+                    place_id=candidate.place_id,
+                    selection={
+                        "utilityId": job.utility_id,
+                        "timeConstraintId": candidate.time_constraint_id,
+                        "placeId": candidate.place_id,
+                        "placeUtilityId": candidate.place_utility_id,
+                    },
+                )
+                try:
+                    return client.submit_booking(
+                        prepared,
+                        before_submit=lambda: self._submission_gate(job.id, label),
+                    )
+                except BookingRejectedError as exc:
+                    outcomes[index] = "rejected"
+                    last_reason = exc.upstream_message or str(exc)
+                    following = (
+                        f"trying {candidates[order[position + 1]].place_name}"
+                        if position + 1 < len(order)
+                        else "no courts left this round"
+                    )
+                    self._reopen_after_rejection(
+                        job.id, outcomes, f"Rejected {label} ({exc}) → {following}"
+                    )
+            self._classify(job, client, candidates, outcomes)
+            taken = outcomes.count("taken")
+            unclear = outcomes.count("unclear")
+            self._save_outcomes(
+                job.id, outcomes, f"Round finished: {taken} courts taken, {unclear} still look free."
+            )
+            if not unclear:
+                raise CandidatesExhausted("Tried every court in every chosen slot; none could be booked.")
+            if utc_now() >= grace_until:
+                raise CandidatesExhausted(
+                    f'Vinhomes Resident kept rejecting courts that still look free. Last reason: "{last_reason}"'
+                )
+            self._wait_until(job.id, utc_now() + timedelta(seconds=ROUND_PAUSE_SECONDS))
+
+    @staticmethod
+    def _classify(job: BookingJob, client, candidates: list[BookingCandidate], outcomes: list[str]) -> None:
+        """Re-read each slot once: a rejected court that is now full or gone was taken."""
+        slot_ids = list(
+            dict.fromkeys(
+                candidates[index].time_constraint_id
+                for index, outcome in enumerate(outcomes)
+                if outcome == "rejected"
+            )
+        )
+        for slot_id in slot_ids:
+            indexes = [
+                index
+                for index, outcome in enumerate(outcomes)
+                if outcome == "rejected" and candidates[index].time_constraint_id == slot_id
+            ]
+            try:
+                places = client.places(job.utility_id, None, candidates[indexes[0]].from_time, slot_id)
+            except BookingError:
+                for index in indexes:
+                    outcomes[index] = "unclear"
+                continue
+            by_id = {place.id: place for place in places}
+            for index in indexes:
+                place = by_id.get(candidates[index].place_id)
+                outcomes[index] = "taken" if place is None or place.is_full else "unclear"
+
+    @staticmethod
+    def _reopen_after_rejection(job_id: int, outcomes: list[str], message: str) -> None:
+        """After an explicit rejection, hand the job back to ``running`` unless it was stopped."""
+        db = SessionLocal()
+        try:
+            job = db.scalar(select(BookingJob).where(BookingJob.id == job_id).with_for_update())
+            if job is None:
+                raise BookingCancelledError("Booking job disappeared")
+            job.candidate_outcomes = json.dumps(outcomes)
+            db.add(JobLog(user_id=job.user_id, job_id=job.id, level="warning", message=message))
+            if job.cancel_requested_at is not None:
+                job.state = "cancelled"
+                job.result_message = STOPPED_AFTER_REJECTION
+                job.lease_until = None
+                job.claimed_by = None
+                db.commit()
+                raise BookingCancelledError(STOPPED_AFTER_REJECTION)
+            job.state = "running"
+            job.lease_until = utc_now() + timedelta(seconds=LEASE_SECONDS)
+            db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
+    def _save_outcomes(job_id: int, outcomes: list[str], message: str) -> None:
+        db = SessionLocal()
+        try:
+            job = db.get(BookingJob, job_id)
+            if job is None:
+                return
+            job.candidate_outcomes = json.dumps(outcomes)
+            db.add(JobLog(user_id=job.user_id, job_id=job.id, level="info", message=message))
+            db.commit()
+        finally:
+            db.close()
 
     def _wait_until(self, job_id: int, fire_at: datetime) -> None:
         """Sleep until ``fire_at``; stop early if the job is cancelled or the worker halts."""
@@ -405,7 +567,7 @@ class JobRunner:
         db.add(JobLog(user_id=job.user_id, job_id=job.id, level=level, message=message))
 
     @staticmethod
-    def _submission_gate(job_id: int) -> None:
+    def _submission_gate(job_id: int, label: str | None = None) -> None:
         db = SessionLocal()
         try:
             job = db.scalar(
@@ -415,14 +577,22 @@ class JobRunner:
                 raise BookingCancelledError("Booking was cancelled before submission")
             if job.state != "running":
                 raise BookingCancelledError("Booking is no longer eligible for submission")
+            if job.candidates and (job.submission_count or 0) >= MAX_SUBMISSIONS:
+                raise CandidatesExhausted(
+                    f"Reached the limit of {MAX_SUBMISSIONS} booking requests for this job; none was accepted."
+                )
             job.state = "submitting"
+            job.submission_count = (job.submission_count or 0) + 1
             job.lease_until = utc_now() + timedelta(seconds=60)
+            started = "Final submission started"
+            if label:
+                started += f" for {label}"
             db.add(
                 JobLog(
                     user_id=job.user_id,
                     job_id=job.id,
                     level="warning",
-                    message="Final submission started; a stop request can no longer interrupt it.",
+                    message=f"{started}; a stop request can no longer interrupt it.",
                 )
             )
             db.commit()
