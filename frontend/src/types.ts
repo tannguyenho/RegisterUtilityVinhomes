@@ -50,18 +50,6 @@ export type TimeSlot = {
   is_full: boolean;
 };
 
-export type Classify = {
-  id: number;
-  name: string;
-  name_en: string | null;
-  description: string | null;
-  image_url: string | null;
-  group_id: number | null;
-  group_name: string | null;
-  place_utility_id: number | null;
-  is_full: boolean;
-};
-
 export type Place = {
   id: number;
   name: string;
@@ -90,7 +78,7 @@ export type BookingJob = {
   timezone: string;
   utility_id: number;
   time_constraint_id: number;
-  classify_id: number;
+  classify_id: number | null;
   place_id: number;
   place_utility_id: number;
   resident_ticket: number;

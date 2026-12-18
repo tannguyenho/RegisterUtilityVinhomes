@@ -3,7 +3,9 @@
    danh xưng thống nhất là "bạn" (quyết định cho bản chạy thật, thay cho "cô" trong bản thiết kế),
    hoặc bỏ hẳn chủ ngữ khi câu vẫn tự nhiên. */
 
-export const PRODUCT_NAME = "CourtKeeper";
+export const PRODUCT_NAME = "Vinhome Register";
+export const UNOFFICIAL_NOTICE = "Công cụ không chính thức, không trực thuộc Vinhomes.";
+export const USER_RESPONSIBILITY_NOTICE = "Bạn tự chịu trách nhiệm với các lịch đặt đã kích hoạt.";
 export type JobState =
   | "scheduled"
   | "retry_wait"

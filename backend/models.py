@@ -61,7 +61,6 @@ class BookingConfig(BaseModel):
             for value in (
                 self.utility_id,
                 self.time_constraint_id,
-                self.classify_id,
                 self.place_id,
                 self.place_utility_id,
             )
@@ -162,7 +161,6 @@ class JobSummary(BaseModel):
     timezone: str
     utility_id: int
     time_constraint_id: int
-    classify_id: int
     place_id: int
     place_utility_id: int
     resident_ticket: int
@@ -171,6 +169,7 @@ class JobSummary(BaseModel):
     attempt_count: int
     cancel_requested: bool = False
     created_at: datetime
+    classify_id: int | None = None
 
 
 class JobCreateRequest(BaseModel):

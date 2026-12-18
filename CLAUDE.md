@@ -53,6 +53,6 @@ Dev runs two processes: `python3 -m uvicorn backend.main:app --reload` (port 800
 
 ## Environment variables
 
-Device headers `device-inf` and `device-id` are read verbatim from the environment (`backend/auth.py`) — the hyphenated names are intentional, not a typo. Other keys: `APP_ENV`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, `COOKIE_SECURE`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, `REGISTRATION_MODE`, `ALLOWED_USERNAMES`, `ALLOWED_UPSTREAM_SUBJECTS`, `RUN_JOB_WORKER_IN_WEB`, `AUTO_CREATE_SCHEMA`.
+Device headers use legacy `device-inf` / `device-id` names first, then Heroku-safe `DEVICE_INF` / `DEVICE_ID` aliases (`backend/auth.py`). Other keys: `APP_ENV`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, `COOKIE_SECURE`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, `REGISTRATION_MODE`, `ALLOWED_USERNAMES`, `ALLOWED_UPSTREAM_SUBJECTS`, `RUN_JOB_WORKER_IN_WEB`, `AUTO_CREATE_SCHEMA`.
 
 Compose must be run as `docker compose --env-file .env.production ...`; without the flag, interpolation picks up the legacy root `.env`.

@@ -31,7 +31,10 @@ def _csrf_cookie_name() -> str:
 
 
 def _device_headers() -> tuple[str, str]:
-    return os.getenv("device-inf", ""), os.getenv("device-id", "")
+    return (
+        os.getenv("device-inf") or os.getenv("DEVICE_INF", ""),
+        os.getenv("device-id") or os.getenv("DEVICE_ID", ""),
+    )
 
 
 def _profile_data(response: dict) -> dict:

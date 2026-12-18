@@ -3,6 +3,7 @@ import { Link } from "wouter";
 
 import { api } from "../api";
 import { DashboardStats } from "../components/DashboardStats";
+import { ErrorNotice } from "../components/ErrorNotice";
 import { ResolveDialog } from "../components/ResolveDialog";
 import { StatusBadge } from "../components/Feedback";
 import { isStoppable } from "../copy";
@@ -351,18 +352,21 @@ export default function TodayPage() {
   const { activeJob, manualReviewJob, jobs, loading, nightWatch, utilityName } = useRuntime();
   const [resolveOpen, setResolveOpen] = useState(false);
   const [bookings, setBookings] = useState<VinhomesBooking[]>([]);
+  const [bookingsError, setBookingsError] = useState<unknown>(null);
+  const [bookingsReload, setBookingsReload] = useState(0);
 
-  // Vé thật chỉ để thống kê; hỏng thì bảng vẫn hiện phần còn lại.
+  // Vé thật chỉ để thống kê; hỏng thì bảng vẫn hiện phần còn lại, nhưng phải nói rõ.
   useEffect(() => {
     let mounted = true;
+    setBookingsError(null);
     api
       .vinhomesBookings()
       .then((items) => mounted && setBookings(items))
-      .catch(() => undefined);
+      .catch((caught) => mounted && setBookingsError(caught));
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [bookingsReload]);
 
   const settled = jobs.find((job) =>
     ["succeeded", "failed", "cancelled"].includes(job.state),
@@ -429,6 +433,13 @@ export default function TodayPage() {
         </div>
 
         {!loading && <DashboardStats bookings={bookings} />}
+        {bookingsError != null && (
+          <ErrorNotice
+            error={bookingsError}
+            retry={() => setBookingsReload((current) => current + 1)}
+            variant="inline"
+          />
+        )}
       </div>
 
       <ResolveDialog

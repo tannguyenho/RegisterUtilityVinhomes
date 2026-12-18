@@ -1,4 +1,5 @@
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import cast
 from collections.abc import Callable
@@ -66,6 +67,18 @@ class UnknownSubmissionError(BookingError):
 
 class BookingCancelledError(BookingError):
     pass
+
+
+@dataclass(frozen=True)
+class PreparedBooking:
+    """Kết quả preflight đã kiểm tra xong: chỉ còn đúng một lệnh POST đặt sân.
+
+    Tách ra để worker có thể chuẩn bị trước giờ mở đặt rồi gửi đúng giờ.
+    Không chứa token; ``payload`` có checksum nên không bao giờ được ghi log.
+    """
+
+    payload: dict[str, Any]
+    selection: dict[str, Any]
 
 
 def _is_edge_rejection(response: requests.Response) -> bool:
@@ -353,19 +366,21 @@ class VinhomesClient:
     def places(
         self,
         utility_id: int,
-        classify_id: int,
+        classify_id: int | None,
         from_time: int,
         time_constraint_id: int,
     ) -> list[PlaceItem]:
+        params: dict[str, Any] = {
+            "fromTime": from_time,
+            "timeConstraintId": time_constraint_id,
+            "monthlyTicket": MONTHLY_TICKET_DISABLED,
+        }
+        if classify_id is not None:
+            params["classifyId"] = classify_id
         response = self._request(
             "GET",
             f"/utility/v0/utility/{utility_id}/places",
-            params={
-                "classifyId": classify_id,
-                "fromTime": from_time,
-                "timeConstraintId": time_constraint_id,
-                "monthlyTicket": MONTHLY_TICKET_DISABLED,
-            },
+            params=params,
         )
         return [self._place(item) for item in self._data(response, "places", allow_empty=True)]
 
@@ -404,11 +419,16 @@ class VinhomesClient:
         config: BookingConfig,
         before_submit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        """Preflight rồi gửi ngay. Giữ nguyên hành vi cũ."""
+        return self.submit_booking(self.prepare_booking(config), before_submit)
+
+    def prepare_booking(self, config: BookingConfig) -> PreparedBooking:
+        """Chạy toàn bộ preflight (chỉ đọc, an toàn thử lại) và dựng sẵn lệnh đặt."""
         if not config.is_complete():
-            raise BookingError("Complete utility, time slot, classify, place, and booking date first")
+            raise BookingError("Complete utility, time slot, place, and booking date first")
         utility_id = cast(int, config.utility_id)
         time_constraint_id = cast(int, config.time_constraint_id)
-        classify_id = cast(int, config.classify_id)
+        classify_id = config.classify_id
         place_id = cast(int, config.place_id)
         place_utility_id = cast(int, config.place_utility_id)
         booking_date = self.booking_timestamp(config.booking_date, config.timezone)
@@ -416,14 +436,15 @@ class VinhomesClient:
         slot = next((item for item in slots if item.id == config.time_constraint_id), None)
         if slot is None:
             raise BookingError("Configured time slot is no longer available")
-        classifies = self.classifies(
-            utility_id,
-            time_constraint_id,
-            slot.from_time,
-        )
-        classify = next((item for item in classifies if item.id == config.classify_id), None)
-        if classify is None:
-            raise BookingError("Configured classify is no longer available")
+        if classify_id is not None:
+            classifies = self.classifies(
+                utility_id,
+                time_constraint_id,
+                slot.from_time,
+            )
+            classify = next((item for item in classifies if item.id == classify_id), None)
+            if classify is None:
+                raise BookingError("Configured classify is no longer available")
         places = self.places(
             utility_id,
             classify_id,
@@ -478,6 +499,23 @@ class VinhomesClient:
         payload["cs"] = self._checksum(
             [booking_date, place_id, time_constraint_id, utility_id]
         )
+        return PreparedBooking(
+            payload=payload,
+            selection={
+                "utilityId": utility_id,
+                "timeConstraintId": time_constraint_id,
+                "classifyId": classify_id,
+                "placeId": place_id,
+                "placeUtilityId": place_utility_id,
+            },
+        )
+
+    def submit_booking(
+        self,
+        prepared: PreparedBooking,
+        before_submit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Gửi đúng một lệnh POST đặt sân. Không bao giờ tự gửi lại."""
         if before_submit:
             before_submit()
         # This POST is deliberately never retried by the client.
@@ -485,17 +523,11 @@ class VinhomesClient:
             "POST",
             "/utility/v0/customer-utility/booking",
             retry_safe=False,
-            json=payload,
+            json=prepared.payload,
         )
         return {
             "response": self._safe_response(result),
-            "selection": {
-                "utilityId": utility_id,
-                "timeConstraintId": time_constraint_id,
-                "classifyId": classify_id,
-                "placeId": place_id,
-                "placeUtilityId": place_utility_id,
-            },
+            "selection": dict(prepared.selection),
         }
 
     @staticmethod

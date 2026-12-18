@@ -38,6 +38,7 @@
 ## Job Semantics
 
 - Job creation uses a per-user idempotency key and freezes an immutable selection snapshot. Editing defaults later must not change an armed job.
+- A scheduled job's first attempt is claimed `BOOKING_PREPARE_LEAD_SECONDS` (default 45, max 120) early: `VinhomesClient.prepare_booking` runs the whole preflight, the worker waits (polling stop every 0.5s), and only `submit_booking` runs at `scheduled_for`. A failed early preflight falls back to the full `book()` at the scheduled time. No POST and no retry ever starts before `scheduled_for`; a worker shutdown during the wait re-arms the job.
 - Retry only preflight/read failures. Jobs stop after 30 attempts or two hours. `manual_review` blocks another job for the same upstream account until explicitly resolved.
 - Stop and final submission share a database gate. If stop commits first, no POST begins; after state becomes `submitting`, stop cannot interrupt the HTTP request.
 - Worker recovery may retry expired `running` preflight leases, but expired `submitting` jobs must become `manual_review`.

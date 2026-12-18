@@ -340,6 +340,9 @@ def update_config(
     )
     if active:
         raise AppError(409, errors.JOB_ACTIVE, "Cancel the active booking job before editing")
+    # Classification is no longer selected by the UI. Keep only legacy IDs
+    # when reconstructing old jobs; new drafts use the unfiltered places query.
+    config.classify_id = None
     return save_config(db, user.id, config)
 
 
@@ -494,7 +497,7 @@ def catalog_places(
     utility_id: int = Query(gt=0),
     booking_date: str = Query(min_length=19, max_length=19),
     time_constraint_id: int = Query(gt=0),
-    classify_id: int = Query(gt=0),
+    classify_id: int | None = Query(default=None, gt=0),
     timezone_name: str = Query(default="Asia/Ho_Chi_Minh", alias="timezone"),
 ) -> list[PlaceItem]:
     try:

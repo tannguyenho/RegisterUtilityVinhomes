@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 import requests
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -15,9 +15,10 @@ os.environ.setdefault(
     base64.urlsafe_b64encode(b"test-key-that-is-exactly-32-byte").decode("ascii"),
 )
 
+from backend.auth import _device_headers  # noqa: E402
 from backend.database import Base, get_db, upgrade_legacy_schema  # noqa: E402
-from backend.main import app  # noqa: E402
 from backend.job_runner import _success  # noqa: E402
+from backend.main import app  # noqa: E402
 from backend.models import (  # noqa: E402
     BookingConfig,
     ClassifyItem,
@@ -37,6 +38,29 @@ from backend.vinhomes_client import (  # noqa: E402
 )
 
 
+class EnvironmentTests(unittest.TestCase):
+    def test_heroku_device_aliases_are_used(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"DEVICE_INF": "Heroku device", "DEVICE_ID": "heroku-id"},
+            clear=True,
+        ):
+            self.assertEqual(_device_headers(), ("Heroku device", "heroku-id"))
+
+    def test_legacy_device_names_take_precedence(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "device-inf": "legacy device",
+                "device-id": "legacy-id",
+                "DEVICE_INF": "Heroku device",
+                "DEVICE_ID": "heroku-id",
+            },
+            clear=True,
+        ):
+            self.assertEqual(_device_headers(), ("legacy device", "legacy-id"))
+
+
 class BookingConfigTests(unittest.TestCase):
     def test_requires_exact_selection_to_be_complete(self) -> None:
         incomplete = BookingConfig(booking_date="18/01/2026 00:00:00")
@@ -51,6 +75,14 @@ class BookingConfigTests(unittest.TestCase):
 
         self.assertFalse(incomplete.is_complete())
         self.assertTrue(complete.is_complete())
+        no_classify = BookingConfig(
+            booking_date="18/01/2026 00:00:00",
+            utility_id=67,
+            time_constraint_id=524,
+            place_id=567,
+            place_utility_id=452,
+        )
+        self.assertTrue(no_classify.is_complete())
         self.assertNotIn("monthly_ticket", complete.model_dump())
 
     def test_timezone_conversion_is_explicit(self) -> None:
@@ -143,6 +175,15 @@ class ClientTests(unittest.TestCase):
 
         self.assertEqual(captured[0]["monthlyTicket"], "false")
         self.assertEqual(captured[1]["monthlyTicket"], "false")
+
+    def test_places_omits_classify_filter_when_unset(self) -> None:
+        client = VinhomesClient(access_token="access")
+        with patch.object(client, "_request", return_value={"data": []}) as request:
+            client.places(67, None, 100, 524)
+
+        params = request.call_args.kwargs["params"]
+        self.assertNotIn("classifyId", params)
+        self.assertEqual(params["monthlyTicket"], "false")
 
     def test_monthly_ticket_reaches_the_wire_lowercase(self) -> None:
         """requests mã hoá bool Python thành "False" — upstream cần "false"."""
@@ -256,6 +297,34 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(request.call_args.kwargs["json"], {"id": 1624131})
         # retry_safe=False là thứ biến một phản hồi mơ hồ thành "phải tự kiểm tra".
         self.assertFalse(request.call_args.kwargs["retry_safe"])
+
+    def test_booking_without_classification_skips_classify_preflight(self) -> None:
+        client = VinhomesClient(access_token="access")
+        config = BookingConfig(
+            booking_date="18/01/2026 00:00:00",
+            timezone="Asia/Ho_Chi_Minh",
+            utility_id=67,
+            time_constraint_id=524,
+            place_id=567,
+            place_utility_id=452,
+            resident_ticket=2,
+        )
+        slots = [TimeSlotItem(id=524, utility_id=67, label="20:00 – 21:00", from_time=100, to_time=200)]
+        submit = Mock(return_value={"code": "200", "message": "OK"})
+
+        with (
+            patch.object(client, "booking_times", return_value=slots),
+            patch.object(client, "classifies") as classifies,
+            patch.object(client, "places", return_value=[PlaceItem(id=567, name="Chosen", place_utility_id=452)]) as places,
+            patch.object(client, "ticket_info", return_value=TicketInfo()),
+            patch.object(client, "_request", submit),
+        ):
+            client.book(config)
+
+        classifies.assert_not_called()
+        places.assert_called_once_with(67, None, 100, 524)
+        self.assertTrue(submit.called)
+        self.assertFalse(submit.call_args.kwargs["retry_safe"])
 
     def test_exact_selection_is_used_for_booking(self) -> None:
         client = VinhomesClient(access_token="access")
@@ -597,3 +666,219 @@ class ApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreparedBookingTests(unittest.TestCase):
+    def _config(self) -> BookingConfig:
+        return BookingConfig(
+            booking_date="18/01/2026 00:00:00",
+            timezone="Asia/Ho_Chi_Minh",
+            utility_id=67,
+            time_constraint_id=524,
+            place_id=567,
+            place_utility_id=452,
+            resident_ticket=4,
+        )
+
+    def test_prepare_sends_nothing_and_submit_posts_once(self) -> None:
+        client = VinhomesClient(access_token="access")
+        slots = [TimeSlotItem(id=524, utility_id=67, label="x", from_time=100, to_time=200)]
+        request = Mock(return_value={"code": None, "message": None, "error": None, "data": {}})
+
+        with (
+            patch.object(client, "booking_times", return_value=slots),
+            patch.object(client, "places", return_value=[PlaceItem(id=567, name="A", place_utility_id=452)]),
+            patch.object(client, "ticket_info", return_value=TicketInfo()),
+            patch.object(client, "_request", request),
+        ):
+            prepared = client.prepare_booking(self._config())
+            request.assert_not_called()
+            result = client.submit_booking(prepared)
+
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[:2], ("POST", "/utility/v0/customer-utility/booking"))
+        self.assertFalse(request.call_args.kwargs["retry_safe"])
+        self.assertEqual(request.call_args.kwargs["json"]["bookingRequests"][0]["placeId"], 567)
+        self.assertEqual(result["selection"]["placeUtilityId"], 452)
+
+
+class JobRunnerTimingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from backend import job_runner
+        from backend.db_models import BookingJob, ProviderAccount, User
+
+        self.job_runner = job_runner
+        self.BookingJob = BookingJob
+        self.engine = create_engine(
+            "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        patcher = patch.object(job_runner, "SessionLocal", self.Session)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.engine.dispose)
+        with self.Session() as db:
+            db.add(User(id=1, upstream_subject="1"))
+            db.add(ProviderAccount(id=1, user_id=1, username_hash="h"))
+            db.commit()
+        self.runner = job_runner.JobRunner()
+
+    def _job(self, starts_in: float, state: str = "scheduled", attempts: int = 0) -> int:
+        from backend.db_models import utc_now
+        from datetime import timedelta
+
+        at = utc_now() + timedelta(seconds=starts_in)
+        with self.Session() as db:
+            job = self.BookingJob(
+                user_id=1,
+                account_id=1,
+                idempotency_key=f"k{starts_in}{state}{attempts}",
+                state=state,
+                booking_date="18/01/2026 00:00:00",
+                start_time="06:00:00",
+                utility_id=67,
+                time_constraint_id=524,
+                place_id=567,
+                place_utility_id=452,
+                resident_ticket=4,
+                retry_interval_seconds=3,
+                scheduled_for=at,
+                next_attempt_at=at,
+                retry_deadline=at + timedelta(hours=2),
+                attempt_count=attempts,
+            )
+            db.add(job)
+            db.commit()
+            return job.id
+
+    def _get(self, job_id: int):
+        with self.Session() as db:
+            return db.get(self.BookingJob, job_id)
+
+    def _logs(self, job_id: int) -> list[str]:
+        from backend.db_models import JobLog
+
+        with self.Session() as db:
+            return [log.message for log in db.scalars(select(JobLog).where(JobLog.job_id == job_id))]
+
+    def test_first_attempt_is_claimed_early_but_not_too_early(self) -> None:
+        far = self._job(starts_in=self.job_runner.PREPARE_LEAD_SECONDS + 60)
+        self.assertIsNone(self.runner._claim_due_job())
+        near = self._job(starts_in=self.job_runner.PREPARE_LEAD_SECONDS - 5)
+        self.assertEqual(self.runner._claim_due_job(), near)
+        self.assertEqual(self._get(far).state, "scheduled")
+
+    def test_retries_are_never_claimed_early(self) -> None:
+        self._job(starts_in=5, state="retry_wait", attempts=1)
+        self._job(starts_in=5, state="scheduled", attempts=1)
+        self.assertIsNone(self.runner._claim_due_job())
+
+    def _run(self, job_id: int, client: Mock) -> None:
+        with patch.object(self.job_runner, "account_client", return_value=client):
+            self.job_runner.JobRunner._execute(self.runner, job_id)
+
+    def test_preflight_runs_before_the_start_time_and_only_the_post_waits(self) -> None:
+        from backend.db_models import utc_now
+        from backend.vinhomes_client import PreparedBooking
+
+        job_id = self._job(starts_in=0.6)
+        self.assertEqual(self.runner._claim_due_job(), job_id)
+        fire_at = self._get(job_id).next_attempt_at
+        times: dict[str, datetime] = {}
+        client = Mock()
+        client.prepare_booking.side_effect = lambda config: (
+            times.setdefault("prepared", utc_now()),
+            PreparedBooking(payload={}, selection={}),
+        )[1]
+        client.submit_booking.side_effect = lambda prepared, before_submit: (
+            before_submit(),
+            times.setdefault("submitted", utc_now()),
+            {"response": {"code": None, "message": None, "error": None, "data": {}}},
+        )[2]
+
+        self._run(job_id, client)
+
+        fire_at = fire_at if fire_at.tzinfo else fire_at.replace(tzinfo=timezone.utc)
+        self.assertLess(times["prepared"], fire_at)
+        self.assertGreaterEqual(times["submitted"], fire_at)
+        client.book.assert_not_called()
+        self.assertEqual(self._get(job_id).state, "succeeded")
+
+    def test_failed_early_preflight_runs_the_full_flow_at_the_start_time(self) -> None:
+        job_id = self._job(starts_in=0.3)
+        self.runner._claim_due_job()
+        client = Mock()
+        client.prepare_booking.side_effect = BookingError("slot not listed yet")
+        client.book.side_effect = lambda config, before_submit: (
+            before_submit(),
+            {"response": {"code": None, "message": None, "error": None, "data": {}}},
+        )[1]
+
+        self._run(job_id, client)
+
+        client.book.assert_called_once()
+        client.submit_booking.assert_not_called()
+        self.assertEqual(self._get(job_id).state, "succeeded")
+        self.assertTrue(any("Early preflight failed" in m for m in self._logs(job_id)))
+
+    def test_stop_during_the_wait_sends_nothing(self) -> None:
+        from backend.db_models import utc_now
+        from backend.vinhomes_client import PreparedBooking
+
+        job_id = self._job(starts_in=5)
+        self.runner._claim_due_job()
+        client = Mock()
+
+        def prepare(config):
+            with self.Session() as db:
+                db.get(self.BookingJob, job_id).cancel_requested_at = utc_now()
+                db.commit()
+            return PreparedBooking(payload={}, selection={})
+
+        client.prepare_booking.side_effect = prepare
+
+        self._run(job_id, client)
+
+        client.submit_booking.assert_not_called()
+        client.book.assert_not_called()
+        self.assertEqual(self._get(job_id).state, "cancelled")
+
+    def test_worker_shutdown_during_the_wait_rearms_the_job(self) -> None:
+        from backend.vinhomes_client import PreparedBooking
+
+        job_id = self._job(starts_in=5)
+        self.runner._claim_due_job()
+        client = Mock()
+        client.prepare_booking.return_value = PreparedBooking(payload={}, selection={})
+        self.runner.halt.set()
+
+        self._run(job_id, client)
+
+        client.submit_booking.assert_not_called()
+        job = self._get(job_id)
+        self.assertEqual(job.state, "scheduled")
+        self.assertIsNone(job.claimed_by)
+
+    def test_retry_after_an_early_failure_waits_for_the_start_time(self) -> None:
+        from backend.vinhomes_client import AuthenticationError
+        from backend.db_models import utc_now
+        from datetime import timedelta
+
+        job_id = self._job(starts_in=30)
+        self.runner._claim_due_job()
+        with self.Session() as db:
+            account = db.get(self.job_runner.ProviderAccount, 1)
+            account.access_expires_at = utc_now() + timedelta(hours=1)
+            db.commit()
+        client = Mock()
+        client.prepare_booking.side_effect = AuthenticationError("token rejected")
+
+        self._run(job_id, client)
+
+        job = self._get(job_id)
+        self.assertEqual(job.state, "retry_wait")
+        nxt = job.next_attempt_at if job.next_attempt_at.tzinfo else job.next_attempt_at.replace(tzinfo=timezone.utc)
+        sched = job.scheduled_for if job.scheduled_for.tzinfo else job.scheduled_for.replace(tzinfo=timezone.utc)
+        self.assertGreaterEqual(nxt, sched)
+        client.submit_booking.assert_not_called()

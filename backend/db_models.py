@@ -106,7 +106,7 @@ class BookingJob(Base):
     timezone: Mapped[str] = mapped_column(String(64), default="Asia/Ho_Chi_Minh")
     utility_id: Mapped[int] = mapped_column(Integer)
     time_constraint_id: Mapped[int] = mapped_column(Integer)
-    classify_id: Mapped[int] = mapped_column(Integer)
+    classify_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     place_id: Mapped[int] = mapped_column(Integer)
     place_utility_id: Mapped[int] = mapped_column(Integer)
     resident_ticket: Mapped[int] = mapped_column(Integer)

@@ -118,23 +118,12 @@ export default function ExplorePage() {
         // Đổi ngày hoặc đổi tiện ích giữa chừng thì bỏ dở, không bắn tiếp
         // request cho lựa chọn đã cũ.
         if (token !== loadToken.current) return;
-        const classifies = await api.classifies({
+        const places = await api.places({
           utilityId: selected.id,
           bookingDate: inputDateToApi(date),
           timeConstraintId: slot.id,
           timezone: TZ,
         });
-        if (token !== loadToken.current) return;
-        const classify = classifies.find((item) => !item.is_full) ?? classifies[0];
-        const places = classify
-          ? await api.places({
-              utilityId: selected.id,
-              bookingDate: inputDateToApi(date),
-              timeConstraintId: slot.id,
-              classifyId: classify.id,
-              timezone: TZ,
-            })
-          : [];
         if (token !== loadToken.current) return;
         // Hiện ngay từng khung giờ vừa xong, không chờ cả loạt.
         setDetails((current) => [...current, { slotId: slot.id, places }]);
