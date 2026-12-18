@@ -119,14 +119,24 @@ class SelectionModelTests(unittest.TestCase):
         self.assertEqual(config.place_mode, "exact")
         self.assertTrue(config.is_complete())
 
-    def test_auto_mode_needs_no_place_and_drops_stale_one(self) -> None:
-        config = BookingConfig(
-            booking_date=DATE, utility_id=3, time_constraint_ids=[8, 7], place_mode="auto", place_id=1155
-        )
+    def test_auto_mode_needs_no_place(self) -> None:
+        config = BookingConfig(booking_date=DATE, utility_id=3, time_constraint_ids=[8, 7], place_mode="auto")
         self.assertTrue(config.is_complete())
         self.assertIsNone(config.place_id)
-        self.assertIsNone(config.place_utility_id)
         self.assertEqual(config.time_constraint_id, 8)
+
+    def test_stale_client_slot_choice_wins_over_echoed_list(self) -> None:
+        # An old SPA tab echoes the list it was given but changes only time_constraint_id.
+        config = BookingConfig(booking_date=DATE, utility_id=3, time_constraint_id=9,
+                               time_constraint_ids=[8], place_id=1155, place_utility_id=837)
+        self.assertEqual(config.time_constraint_ids, [9])
+        self.assertEqual(config.time_constraint_id, 9)
+
+    def test_stale_client_court_choice_forces_exact_mode(self) -> None:
+        config = BookingConfig(booking_date=DATE, utility_id=3, time_constraint_ids=[8],
+                               place_mode="auto", place_id=1155, place_utility_id=837)
+        self.assertEqual(config.place_mode, "exact")
+        self.assertEqual(config.place_id, 1155)
 
     def test_slot_list_is_deduplicated_and_capped(self) -> None:
         self.assertEqual(BookingConfig(time_constraint_ids=[8, 7, 8]).time_constraint_ids, [8, 7])
@@ -519,6 +529,31 @@ class CandidateRunTests(unittest.TestCase):
         self.assertEqual(len(client.sent), 1)
         self.assertEqual(job.result_message, "Stopped after a rejected attempt; no further request sent.")
         self.assertEqual(self._logs(job_id).count("Stopped after a rejected attempt; no further request sent."), 1)
+
+    def test_rejection_after_the_row_left_submitting_sends_nothing_more(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A"), _cand(8, 1155, "B")])
+        client = self._client([self._rejected(), SUCCESS])
+        original = client.submit_booking.side_effect
+
+        def submit_then_recovered(prepared, before_submit=None):
+            try:
+                return original(prepared, before_submit)
+            finally:
+                with self.Session() as db:
+                    db.get(self.BookingJob, job_id).state = "manual_review"
+                    db.commit()
+
+        client.submit_booking.side_effect = submit_then_recovered
+        self._run(job_id, client)
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(self._get(job_id).state, "manual_review")
+
+    def test_unexpected_reread_error_counts_as_unclear(self) -> None:
+        job_id = self._job([_cand(8, 1153, "A")], started_ago=61)
+        client = self._client([self._rejected()], places=KeyError("isFull"))
+        self._run(job_id, client)
+        self.assertEqual(self._get(job_id).state, "failed")
+        self.assertEqual(len(client.sent), 1)
 
     def test_submission_cap_is_enforced(self) -> None:
         candidates = [_cand(8, 2000 + i, f"Court {i}") for i in range(25)]

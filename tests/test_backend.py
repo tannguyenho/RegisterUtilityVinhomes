@@ -671,6 +671,34 @@ class ApiTests(unittest.TestCase):
         self.assertTrue(any("a note" in entry["message"] for entry in logs))
         self.assertTrue(any("Tennis 01" in entry["message"] and "Tennis 05" in entry["message"] for entry in logs))
 
+    def test_create_job_rechecks_for_an_active_job_after_reading_upstream(self) -> None:
+        from backend.db_models import BookingJob, ProviderAccount
+
+        client = TestClient(app)
+        csrf = self._login(client, 306, "Resident Two Tabs")
+        self._save_auto_config(client, csrf)
+
+        def other_tab_arms_meanwhile(*_args, **_kwargs):
+            with self.Session() as db:
+                account = db.scalar(select(ProviderAccount))
+                db.add(BookingJob(
+                    user_id=account.user_id, account_id=account.id, idempotency_key="other-tab-key",
+                    state="scheduled", booking_date="19/12/2026 00:00:00", utility_id=3, time_constraint_id=8,
+                    resident_ticket=4, scheduled_for=datetime.now(timezone.utc),
+                    next_attempt_at=datetime.now(timezone.utc),
+                ))
+                db.commit()
+            return self._candidates(), []
+
+        with patch("backend.main.build_candidates", side_effect=other_tab_arms_meanwhile):
+            created = client.post(
+                "/api/jobs",
+                json={"idempotency_key": "this-tab-key-306", "confirmation": "BOOK"},
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(created.status_code, 409)
+        self.assertEqual(len(client.get("/api/jobs").json()), 1)
+
     def test_create_job_reports_selection_error(self) -> None:
         from backend.candidates import CandidateError
 

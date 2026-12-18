@@ -36,12 +36,20 @@ class BookingConfig(BaseModel):
 
     @model_validator(mode="after")
     def sync_selection(self) -> "BookingConfig":
-        if self.time_constraint_ids:
-            self.time_constraint_id = self.time_constraint_ids[0]
-        elif self.time_constraint_id is not None:
-            self.time_constraint_ids = [self.time_constraint_id]
-        if self.place_mode == "auto":
-            self.place_id = None
+        # The current client always sends time_constraint_id == time_constraint_ids[0]
+        # and clears place_id when it picks auto. A disagreement means an older tab that
+        # only knows the single fields changed them while echoing the rest: its explicit
+        # single choice wins, so the job never books a slot or court the user moved off.
+        ids, single = self.time_constraint_ids, self.time_constraint_id
+        if ids and single is not None and single != ids[0]:
+            self.time_constraint_ids = [single]
+        elif ids:
+            self.time_constraint_id = ids[0]
+        elif single is not None:
+            self.time_constraint_ids = [single]
+        if self.place_id is not None:
+            self.place_mode = "exact"
+        elif self.place_mode == "auto":
             self.place_utility_id = None
         return self
 

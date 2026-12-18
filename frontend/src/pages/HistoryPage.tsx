@@ -5,7 +5,7 @@ import { api } from "../api";
 import { ErrorNotice } from "../components/ErrorNotice";
 import { EmptyState, Skeleton, StatusBadge } from "../components/Feedback";
 import { ResolveDialog } from "../components/ResolveDialog";
-import { stateCopy } from "../copy";
+import { STOPPED_BEFORE_REQUEST, stateCopy, stoppedAfterRequests } from "../copy";
 import { Icons } from "../icons";
 import { useRuntime } from "../RuntimeContext";
 import type { BookingJob, LogEntry } from "../types";
@@ -28,7 +28,7 @@ function why(job: BookingJob): string {
     case "failed":
       return `Hết chỗ trước khi tới lượt mình, sau ${job.attempt_count} lần thử.`;
     case "cancelled":
-      return "Bạn dừng lượt này, chưa gửi yêu cầu nào.";
+      return job.submission_count > 0 ? stoppedAfterRequests(job.submission_count) : STOPPED_BEFORE_REQUEST;
     case "manual_review":
       return "Vinhomes Resident trả lời không rõ. Bạn mở app kiểm tra xem đã có vé chưa.";
     default:
@@ -75,7 +75,10 @@ function story(job: BookingJob, utility: string) {
   } else if (job.state === "cancelled") {
     items.push({
       text: "Bạn dừng lượt này",
-      meta: "Chưa gửi yêu cầu nào đi cả",
+      meta:
+        job.submission_count > 0
+          ? `Đã gửi ${job.submission_count} yêu cầu, đều bị từ chối; không gửi thêm`
+          : "Chưa gửi yêu cầu nào đi cả",
     });
   } else if (job.state === "manual_review") {
     items.push({

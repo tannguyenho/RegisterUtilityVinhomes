@@ -113,3 +113,9 @@ export const COURT_AUTO_DETAIL =
   "Gửi lần lượt theo thứ tự Vinhomes; bị từ chối thì chuyển ngay sân khác.";
 export const COURT_AUTO_SUMMARY = "Tự động (mọi sân, theo thứ tự Vinhomes)";
 export const CANDIDATES_TITLE = "Sẽ thử lần lượt";
+
+/** Dừng sau khi đã có yêu cầu bị Vinhomes từ chối — không được nói "chưa gửi yêu cầu nào". */
+export function stoppedAfterRequests(count: number): string {
+  return `Bạn dừng lượt này sau ${count} yêu cầu bị từ chối; không gửi thêm yêu cầu nào.`;
+}
+export const STOPPED_BEFORE_REQUEST = "Bạn dừng lượt này, chưa gửi yêu cầu nào.";

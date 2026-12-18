@@ -571,6 +571,28 @@ def active_job(db: Db, user: UserContext):
     return _job_summary(job) if job else None
 
 
+
+def _job_conflict(db: Session, user_id: int, account_id: int, idempotency_key: str) -> BookingJob | None:
+    """Return the job this key already created, or raise if the account has an unresolved one."""
+    existing = db.scalar(
+        select(BookingJob).where(
+            BookingJob.user_id == user_id,
+            BookingJob.idempotency_key == idempotency_key,
+        )
+    )
+    if existing:
+        return existing
+    active = db.scalar(
+        select(BookingJob).where(
+            BookingJob.account_id == account_id,
+            BookingJob.state.in_(["scheduled", "retry_wait", "running", "submitting", "manual_review"]),
+            BookingJob.cancel_requested_at.is_(None),
+        )
+    )
+    if active:
+        raise AppError(409, errors.JOB_NEEDS_REVIEW, "This Vinhomes Resident account already has an unresolved job")
+    return None
+
 @app.post("/api/jobs", response_model=JobSummary, status_code=201)
 def create_job(
     payload: JobCreateRequest,
@@ -578,23 +600,9 @@ def create_job(
     context: ProtectedContext,
 ) -> JobSummary:
     user, account, _ = context
-    existing = db.scalar(
-        select(BookingJob).where(
-            BookingJob.user_id == user.id,
-            BookingJob.idempotency_key == payload.idempotency_key,
-        )
-    )
+    existing = _job_conflict(db, user.id, account.id, payload.idempotency_key)
     if existing:
         return _job_summary(existing)
-    active = db.scalar(
-        select(BookingJob).where(
-            BookingJob.account_id == account.id,
-            BookingJob.state.in_(["scheduled", "retry_wait", "running", "submitting", "manual_review"]),
-            BookingJob.cancel_requested_at.is_(None),
-        )
-    )
-    if active:
-        raise AppError(409, errors.JOB_NEEDS_REVIEW, "This Vinhomes Resident account already has an unresolved job")
     config = load_config(db, user.id)
     if not config.is_complete():
         raise AppError(422, errors.SELECTION_INCOMPLETE, "Complete and save every booking selection first")
@@ -605,6 +613,12 @@ def create_job(
         raise AppError(422, errors.SELECTION_INCOMPLETE, str(exc)) from exc
     except BookingError as exc:
         raise _upstream_error(exc) from exc
+    # The upstream read takes seconds; another tab may have armed a job meanwhile.
+    # Serialise on the account row and check again before inserting.
+    db.scalar(select(ProviderAccount).where(ProviderAccount.id == account.id).with_for_update())
+    existing = _job_conflict(db, user.id, account.id, payload.idempotency_key)
+    if existing:
+        return _job_summary(existing)
     scheduled_for = utc_now() if payload.run_immediately else _scheduled_for(config)
     job_start_time = "" if payload.run_immediately else config.start_time
     job = BookingJob(

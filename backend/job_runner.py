@@ -56,6 +56,11 @@ class CandidatesExhausted(Exception):
     """No candidate is left to try; the job ends as failed without another request."""
 
 
+class SubmissionStateLost(Exception):
+    """The row left ``submitting`` while a request was in flight (recovery or an operator
+    moved it). Whatever it now says wins: send nothing more and leave the row as it is."""
+
+
 class WorkerStopping(Exception):
     """The worker is shutting down while a claimed job waits for its start time."""
 
@@ -308,6 +313,9 @@ class JobRunner:
                 job.claimed_by = None
                 self._log(db, job, "error", job.result_message)
                 db.commit()
+            except SubmissionStateLost:
+                # Another actor (recovery → manual_review) owns the row now; do not overwrite it.
+                db.rollback()
             except CandidatesExhausted as exc:
                 db.refresh(job)
                 self._finish_error(db, job, str(exc), terminal=True)
@@ -457,7 +465,7 @@ class JobRunner:
             ]
             try:
                 places = client.places(job.utility_id, None, candidates[indexes[0]].from_time, slot_id)
-            except BookingError:
+            except Exception:  # noqa: BLE001 - an unreadable answer must never strand the job
                 for index in indexes:
                     outcomes[index] = "unclear"
                 continue
@@ -474,6 +482,12 @@ class JobRunner:
             job = db.scalar(select(BookingJob).where(BookingJob.id == job_id).with_for_update())
             if job is None:
                 raise BookingCancelledError("Booking job disappeared")
+            if job.state != "submitting":
+                db.add(JobLog(user_id=job.user_id, job_id=job.id, level="warning", message=(
+                    f"{message.split(' → ')[0]}; the job is now {job.state}, so no further request is sent."
+                )))
+                db.commit()
+                raise SubmissionStateLost(job.state)
             job.candidate_outcomes = json.dumps(outcomes)
             db.add(JobLog(user_id=job.user_id, job_id=job.id, level="warning", message=message))
             if job.cancel_requested_at is not None:
