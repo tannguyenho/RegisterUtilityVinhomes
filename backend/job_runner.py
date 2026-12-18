@@ -256,7 +256,21 @@ class JobRunner:
             job_id = job.id
             fire_at = _utc(job.next_attempt_at)
             try:
-                client = account_client(db, account)
+                # Claimed before the opening: renew the Vinhomes session now, while it is
+                # quiet, so no token expires mid-run (production lost both 16/12 and 18/12
+                # runs to a token that died ~2 minutes after 08:30).
+                client = account_client(
+                    db,
+                    account,
+                    refresh_ahead=fire_at > utc_now(),
+                    on_refresh_failure=lambda reason: self._log(
+                        db,
+                        job,
+                        "warning",
+                        f"Could not renew the Vinhomes Resident session before the opening ({reason}); "
+                        "using the current one.",
+                    ),
+                )
                 gate = lambda: self._submission_gate(job_id)  # noqa: E731
                 if job.candidates:
                     # Every ID was read when the job was armed: send at the opening

@@ -427,6 +427,10 @@ def account_cancel_booking(
         raise AppError(502, errors.CANCEL_AMBIGUOUS, str(exc)) from exc
     except AuthenticationError as exc:
         raise AppError(401, errors.SESSION_EXPIRED, str(exc)) from exc
+    except (UpstreamTimeoutError, UpstreamUnreachableError, UpstreamStatusError) as exc:
+        # Read-type failures can only come from the token refresh before the cancel:
+        # the cancel itself was never sent.
+        raise _upstream_error(exc) from exc
     except BookingError as exc:
         raise AppError(502, errors.CANCEL_REJECTED, str(exc)) from exc
     try:

@@ -300,8 +300,14 @@ class VinhomesClient:
                 "/iam/v0/security/refresh-token",
                 json={"refreshToken": self.refresh_token_value},
             )
-        except BookingError as exc:
+        except AuthenticationError as exc:
             raise AuthenticationError("Vinhomes Resident token refresh failed") from exc
+        except UpstreamStatusError as exc:
+            # Only an explicit refusal means the session is gone. A timeout, 5xx or
+            # 429 at 08:30 is Vinhomes being overloaded: the caller retries.
+            if exc.status_code in (400, 401, 403):
+                raise AuthenticationError("Vinhomes Resident token refresh failed") from exc
+            raise
         data = response.get("data")
         if not isinstance(data, dict) or not data.get("accessToken"):
             raise AuthenticationError("Vinhomes Resident token refresh failed")

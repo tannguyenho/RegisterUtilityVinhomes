@@ -505,6 +505,28 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json()["csrf_token"]
 
+    def test_cancel_reports_a_refresh_timeout_as_upstream_timeout_without_sending(self) -> None:
+        from backend.db_models import ProviderAccount
+
+        client = TestClient(app)
+        csrf = self._login(client, 307, "Resident Cancel Timeout")
+        with self.Session() as db:
+            db.scalar(select(ProviderAccount)).access_expires_at = datetime.now(timezone.utc)
+            db.commit()
+        with (
+            patch("backend.auth.VinhomesClient.refresh", side_effect=UpstreamTimeoutError("timed out")),
+            patch("backend.auth.VinhomesClient.cancel_booking") as cancel,
+        ):
+            response = client.post(
+                "/api/account/bookings/5/cancel",
+                json={"confirmation": "CANCEL"},
+                headers={"X-CSRF-Token": csrf},
+            )
+        cancel.assert_not_called()
+        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.json()["code"], "upstream_timeout")
+        self.assertEqual(client.get("/api/config").status_code, 200)
+
     def test_errors_carry_a_stable_code_for_the_client(self) -> None:
         client = TestClient(app)
 
