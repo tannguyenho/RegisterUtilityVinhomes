@@ -5,12 +5,19 @@ import unittest
 from unittest.mock import Mock, patch
 
 import requests
+from pydantic import ValidationError
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
 os.environ.setdefault(
     "TOKEN_ENCRYPTION_KEY",
     base64.urlsafe_b64encode(b"test-key-that-is-exactly-32-byte").decode("ascii"),
 )
 
+from backend.config_store import load_config, save_config  # noqa: E402
+from backend.database import Base, upgrade_legacy_schema  # noqa: E402
+from backend.db_models import User  # noqa: E402
 from backend.models import BookingConfig, PlaceItem, TicketInfo, TimeSlotItem  # noqa: E402
 from backend.vinhomes_client import (  # noqa: E402
     BookingRejectedError,
@@ -93,6 +100,100 @@ class ClientRejectionTests(unittest.TestCase):
         )
         self.assertEqual(built.payload, prepared.payload)
         self.assertEqual(built.selection, {"placeId": 567})
+
+
+DATE = "18/01/2026 00:00:00"
+
+
+class SelectionModelTests(unittest.TestCase):
+    def test_legacy_single_slot_config_round_trips(self) -> None:
+        config = BookingConfig(
+            booking_date=DATE, utility_id=3, time_constraint_id=8, place_id=1155, place_utility_id=837
+        )
+        self.assertEqual(config.time_constraint_ids, [8])
+        self.assertEqual(config.place_mode, "exact")
+        self.assertTrue(config.is_complete())
+
+    def test_auto_mode_needs_no_place_and_drops_stale_one(self) -> None:
+        config = BookingConfig(
+            booking_date=DATE, utility_id=3, time_constraint_ids=[8, 7], place_mode="auto", place_id=1155
+        )
+        self.assertTrue(config.is_complete())
+        self.assertIsNone(config.place_id)
+        self.assertIsNone(config.place_utility_id)
+        self.assertEqual(config.time_constraint_id, 8)
+
+    def test_slot_list_is_deduplicated_and_capped(self) -> None:
+        self.assertEqual(BookingConfig(time_constraint_ids=[8, 7, 8]).time_constraint_ids, [8, 7])
+        with self.assertRaises(ValidationError):
+            BookingConfig(time_constraint_ids=[1, 2, 3, 4, 5, 6])
+        with self.assertRaises(ValidationError):
+            BookingConfig(time_constraint_ids=[0])
+
+    def test_exact_mode_without_place_is_incomplete(self) -> None:
+        config = BookingConfig(booking_date=DATE, utility_id=3, time_constraint_ids=[8])
+        self.assertFalse(config.is_complete())
+
+    def test_clearing_the_slot_list_clears_the_primary_slot(self) -> None:
+        config = BookingConfig(time_constraint_ids=[], time_constraint_id=None)
+        self.assertIsNone(config.time_constraint_id)
+        self.assertEqual(config.time_constraint_ids, [])
+
+
+class ConfigStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        Base.metadata.create_all(self.engine)
+        self.addCleanup(self.engine.dispose)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
+        with self.Session() as db:
+            db.add(User(id=1, upstream_subject="1"))
+            db.commit()
+
+    def test_prioritised_slots_and_mode_persist(self) -> None:
+        with self.Session() as db:
+            save_config(
+                db,
+                1,
+                BookingConfig(booking_date=DATE, utility_id=3, time_constraint_ids=[8, 7], place_mode="auto"),
+            )
+        with self.Session() as db:
+            loaded = load_config(db, 1)
+        self.assertEqual(loaded.time_constraint_ids, [8, 7])
+        self.assertEqual(loaded.place_mode, "auto")
+        self.assertEqual(loaded.time_constraint_id, 8)
+
+    def test_row_saved_before_the_feature_loads_as_one_exact_slot(self) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO booking_configs (user_id, booking_date, start_time, timezone, utility_id,"
+                    " time_constraint_id, place_id, place_utility_id, resident_ticket, countdown_seconds,"
+                    " updated_at) VALUES (1, :d, '', 'Asia/Ho_Chi_Minh', 3, 8, 1155, 837, 4, 3,"
+                    " CURRENT_TIMESTAMP)"
+                ),
+                {"d": DATE},
+            )
+        with self.Session() as db:
+            loaded = load_config(db, 1)
+        self.assertEqual(loaded.time_constraint_ids, [8])
+        self.assertEqual(loaded.place_mode, "exact")
+
+    def test_dev_database_gets_the_new_columns(self) -> None:
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+        self.addCleanup(engine.dispose)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("CREATE TABLE booking_configs (id INTEGER PRIMARY KEY, user_id INTEGER)")
+            connection.exec_driver_sql("CREATE TABLE booking_jobs (id INTEGER PRIMARY KEY, user_id INTEGER)")
+        upgrade_legacy_schema(engine)
+        from sqlalchemy import inspect
+
+        configs = {c["name"] for c in inspect(engine).get_columns("booking_configs")}
+        jobs = {c["name"] for c in inspect(engine).get_columns("booking_jobs")}
+        self.assertTrue({"time_constraint_ids", "place_mode"} <= configs)
+        self.assertTrue(
+            {"time_constraint_ids", "place_mode", "candidates", "candidate_outcomes", "submission_count"} <= jobs
+        )
 
 
 if __name__ == "__main__":

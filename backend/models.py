@@ -1,7 +1,9 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+MAX_SLOTS = 5
 
 
 class BookingConfig(BaseModel):
@@ -17,6 +19,31 @@ class BookingConfig(BaseModel):
     # real bound is enforced against ticket-info during preflight, not here.
     resident_ticket: int = Field(default=4, ge=1, le=100)
     countdown_seconds: int = Field(default=60, ge=1, le=3600)
+    # Khung giờ theo thứ tự ưu tiên; phần tử đầu luôn trùng ``time_constraint_id``.
+    time_constraint_ids: list[int] = Field(default_factory=list)
+    # "auto": thử mọi sân của từng khung theo thứ tự Vinhomes — người dùng phải chủ động chọn.
+    place_mode: Literal["exact", "auto"] = "exact"
+
+    @field_validator("time_constraint_ids")
+    @classmethod
+    def validate_time_constraint_ids(cls, value: list[int]) -> list[int]:
+        unique = list(dict.fromkeys(value))
+        if any(item <= 0 for item in unique):
+            raise ValueError("Time slot ids must be positive")
+        if len(unique) > MAX_SLOTS:
+            raise ValueError(f"Choose at most {MAX_SLOTS} time slots")
+        return unique
+
+    @model_validator(mode="after")
+    def sync_selection(self) -> "BookingConfig":
+        if self.time_constraint_ids:
+            self.time_constraint_id = self.time_constraint_ids[0]
+        elif self.time_constraint_id is not None:
+            self.time_constraint_ids = [self.time_constraint_id]
+        if self.place_mode == "auto":
+            self.place_id = None
+            self.place_utility_id = None
+        return self
 
     @field_validator("booking_date")
     @classmethod
@@ -56,15 +83,11 @@ class BookingConfig(BaseModel):
         return value
 
     def is_complete(self) -> bool:
-        return bool(self.booking_date) and all(
-            value is not None
-            for value in (
-                self.utility_id,
-                self.time_constraint_id,
-                self.place_id,
-                self.place_utility_id,
-            )
-        )
+        if not (self.booking_date and self.utility_id and self.time_constraint_ids):
+            return False
+        if self.place_mode == "auto":
+            return True
+        return self.place_id is not None and self.place_utility_id is not None
 
 
 class LoginRequest(BaseModel):
@@ -152,6 +175,17 @@ class CancelBookingRequest(BaseModel):
     confirmation: Literal["CANCEL"]
 
 
+class BookingCandidate(BaseModel):
+    """Một cặp khung giờ × sân được chụp lúc hẹn giờ; worker gửi theo đúng thứ tự này."""
+
+    time_constraint_id: int
+    slot_label: str
+    from_time: int
+    place_id: int
+    place_utility_id: int | None = None
+    place_name: str
+
+
 class JobSummary(BaseModel):
     id: int
     state: str
@@ -161,8 +195,8 @@ class JobSummary(BaseModel):
     timezone: str
     utility_id: int
     time_constraint_id: int
-    place_id: int
-    place_utility_id: int
+    place_id: int | None = None
+    place_utility_id: int | None = None
     resident_ticket: int
     scheduled_for: datetime
     next_attempt_at: datetime | None = None
@@ -170,6 +204,10 @@ class JobSummary(BaseModel):
     cancel_requested: bool = False
     created_at: datetime
     classify_id: int | None = None
+    time_constraint_ids: list[int] = Field(default_factory=list)
+    place_mode: str = "exact"
+    candidates: list[BookingCandidate] = Field(default_factory=list)
+    submission_count: int = 0
 
 
 class JobCreateRequest(BaseModel):

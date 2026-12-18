@@ -87,6 +87,8 @@ class BookingConfigRecord(Base):
     place_utility_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     resident_ticket: Mapped[int] = mapped_column(Integer, default=4)
     countdown_seconds: Mapped[int] = mapped_column(Integer, default=60)
+    time_constraint_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    place_mode: Mapped[str] = mapped_column(String(8), default="exact", server_default="exact")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
 
 
@@ -107,9 +109,15 @@ class BookingJob(Base):
     utility_id: Mapped[int] = mapped_column(Integer)
     time_constraint_id: Mapped[int] = mapped_column(Integer)
     classify_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    place_id: Mapped[int] = mapped_column(Integer)
-    place_utility_id: Mapped[int] = mapped_column(Integer)
+    place_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    place_utility_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     resident_ticket: Mapped[int] = mapped_column(Integer)
+    time_constraint_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    place_mode: Mapped[str] = mapped_column(String(8), default="exact", server_default="exact")
+    # Danh sách ứng viên đóng băng lúc hẹn giờ (JSON) và trạng thái từng ứng viên.
+    candidates: Mapped[str | None] = mapped_column(Text, nullable=True)
+    candidate_outcomes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    submission_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     retry_interval_seconds: Mapped[int] = mapped_column(Integer, default=60)
     scheduled_for: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
