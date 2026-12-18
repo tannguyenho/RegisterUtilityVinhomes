@@ -598,17 +598,18 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(first.get("/api/config").json()["place_id"], 567)
         self.assertIsNone(second.get("/api/config").json()["place_id"])
 
-        created = first.post(
-            "/api/jobs",
-            json={"idempotency_key": "booking-request-101", "confirmation": "BOOK"},
-            headers={"X-CSRF-Token": first_csrf},
-        )
-        self.assertEqual(created.status_code, 201)
-        duplicate = first.post(
-            "/api/jobs",
-            json={"idempotency_key": "booking-request-101", "confirmation": "BOOK"},
-            headers={"X-CSRF-Token": first_csrf},
-        )
+        with patch("backend.main.build_candidates", return_value=(self._candidates(), [])):
+            created = first.post(
+                "/api/jobs",
+                json={"idempotency_key": "booking-request-101", "confirmation": "BOOK"},
+                headers={"X-CSRF-Token": first_csrf},
+            )
+            self.assertEqual(created.status_code, 201)
+            duplicate = first.post(
+                "/api/jobs",
+                json={"idempotency_key": "booking-request-101", "confirmation": "BOOK"},
+                headers={"X-CSRF-Token": first_csrf},
+            )
         self.assertEqual(duplicate.status_code, 201)
         self.assertEqual(created.json()["id"], duplicate.json()["id"])
         self.assertEqual(second.get("/api/jobs").json(), [])
@@ -619,6 +620,73 @@ class ApiTests(unittest.TestCase):
         )
         self.assertEqual(second_logout.status_code, 204)
         self.assertEqual(second.get("/api/config").status_code, 401)
+
+    @staticmethod
+    def _candidates() -> list:
+        from backend.models import BookingCandidate
+
+        return [
+            BookingCandidate(time_constraint_id=8, slot_label="06:00 – 07:00", from_time=1, place_id=1153,
+                             place_utility_id=835, place_name="Tennis 01"),
+            BookingCandidate(time_constraint_id=7, slot_label="07:00 – 08:00", from_time=2, place_id=1160,
+                             place_utility_id=842, place_name="Tennis 05"),
+        ]
+
+    def _save_auto_config(self, client: TestClient, csrf: str) -> None:
+        saved = client.put(
+            "/api/config",
+            json={
+                "booking_date": "19/12/2026 00:00:00",
+                "start_time": "08:30:00",
+                "timezone": "Asia/Ho_Chi_Minh",
+                "utility_id": 3,
+                "time_constraint_ids": [8, 7],
+                "place_mode": "auto",
+                "resident_ticket": 4,
+                "countdown_seconds": 3,
+            },
+            headers={"X-CSRF-Token": csrf},
+        )
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json()["time_constraint_ids"], [8, 7])
+
+    def test_create_job_freezes_candidates(self) -> None:
+        client = TestClient(app)
+        csrf = self._login(client, 304, "Resident Auto")
+        self._save_auto_config(client, csrf)
+        with patch("backend.main.build_candidates", return_value=(self._candidates(), ["a note"])) as builder:
+            created = client.post(
+                "/api/jobs",
+                json={"idempotency_key": "auto-booking-304", "confirmation": "BOOK"},
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(created.status_code, 201)
+        job = created.json()
+        self.assertEqual(job["place_mode"], "auto")
+        self.assertEqual(job["time_constraint_ids"], [8, 7])
+        self.assertEqual([c["place_id"] for c in job["candidates"]], [1153, 1160])
+        self.assertIsNone(job["place_id"])
+        self.assertEqual(builder.call_args.args[1].time_constraint_ids, [8, 7])
+        logs = client.get("/api/logs").json()
+        self.assertTrue(any("a note" in entry["message"] for entry in logs))
+        self.assertTrue(any("Tennis 01" in entry["message"] and "Tennis 05" in entry["message"] for entry in logs))
+
+    def test_create_job_reports_selection_error(self) -> None:
+        from backend.candidates import CandidateError
+
+        client = TestClient(app)
+        csrf = self._login(client, 305, "Resident Broken")
+        self._save_auto_config(client, csrf)
+        with patch("backend.main.build_candidates", side_effect=CandidateError("Time slot 7 is not offered")):
+            created = client.post(
+                "/api/jobs",
+                json={"idempotency_key": "auto-booking-305", "confirmation": "BOOK"},
+                headers={"X-CSRF-Token": csrf},
+            )
+        self.assertEqual(created.status_code, 422)
+        self.assertEqual(created.json()["code"], "selection_incomplete")
+        self.assertIn("Time slot 7", created.json()["detail"])
+        self.assertIsNone(client.get("/api/jobs/active").json())
 
     def test_immediate_job_bypasses_saved_schedule_without_changing_config(self) -> None:
         client = TestClient(app)
@@ -643,15 +711,16 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(saved.status_code, 200)
 
         before = datetime.now(timezone.utc)
-        created = client.post(
-            "/api/jobs",
-            json={
-                "idempotency_key": "immediate-booking-request-303",
-                "confirmation": "BOOK",
-                "run_immediately": True,
-            },
-            headers={"X-CSRF-Token": csrf},
-        )
+        with patch("backend.main.build_candidates", return_value=(self._candidates(), [])):
+            created = client.post(
+                "/api/jobs",
+                json={
+                    "idempotency_key": "immediate-booking-request-303",
+                    "confirmation": "BOOK",
+                    "run_immediately": True,
+                },
+                headers={"X-CSRF-Token": csrf},
+            )
         after = datetime.now(timezone.utc)
 
         self.assertEqual(created.status_code, 201)

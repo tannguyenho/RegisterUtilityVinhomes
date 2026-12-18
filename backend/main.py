@@ -27,6 +27,7 @@ from backend.auth import (
     login,
     logout,
 )
+from backend.candidates import CandidateError, build_candidates
 from backend.config_store import load_config, save_config
 from backend.database import DATABASE_URL, get_db, init_db
 from backend import errors
@@ -35,6 +36,7 @@ from backend.db_models import BookingJob, JobLog, ProviderAccount, User, WebSess
 from backend.job_runner import JobRunner
 from backend.models import (
     AuthStatus,
+    BookingCandidate,
     BookingConfig,
     BookingHistoryItem,
     CancelBookingRequest,
@@ -235,6 +237,12 @@ def _job_summary(job: BookingJob) -> JobSummary:
         attempt_count=job.attempt_count,
         cancel_requested=job.cancel_requested_at is not None,
         created_at=job.created_at,
+        time_constraint_ids=(
+            json.loads(job.time_constraint_ids) if job.time_constraint_ids else [job.time_constraint_id]
+        ),
+        place_mode=job.place_mode or "exact",
+        candidates=[BookingCandidate(**item) for item in json.loads(job.candidates or "[]")],
+        submission_count=job.submission_count or 0,
     )
 
 
@@ -590,6 +598,13 @@ def create_job(
     config = load_config(db, user.id)
     if not config.is_complete():
         raise AppError(422, errors.SELECTION_INCOMPLETE, "Complete and save every booking selection first")
+    # Đọc Vinhomes ngay lúc hẹn giờ: lúc mở cổng worker chỉ gửi, không đọc gì.
+    try:
+        candidates, notes = account_read(db, context, lambda client: build_candidates(client, config))
+    except CandidateError as exc:
+        raise AppError(422, errors.SELECTION_INCOMPLETE, str(exc)) from exc
+    except BookingError as exc:
+        raise _upstream_error(exc) from exc
     scheduled_for = utc_now() if payload.run_immediately else _scheduled_for(config)
     job_start_time = "" if payload.run_immediately else config.start_time
     job = BookingJob(
@@ -606,6 +621,9 @@ def create_job(
         place_id=config.place_id,
         place_utility_id=config.place_utility_id,
         resident_ticket=config.resident_ticket,
+        time_constraint_ids=json.dumps(config.time_constraint_ids),
+        place_mode=config.place_mode,
+        candidates=json.dumps([candidate.model_dump() for candidate in candidates], ensure_ascii=False),
         retry_interval_seconds=config.countdown_seconds,
         scheduled_for=scheduled_for,
         next_attempt_at=scheduled_for,
@@ -628,6 +646,20 @@ def create_job(
                 if payload.run_immediately
                 else "Live booking job armed from the control panel."
             ),
+        )
+    )
+    for note in notes:
+        db.add(JobLog(user_id=user.id, job_id=job.id, level="info", message=note))
+    order = ", ".join(
+        f"{index}. {candidate.slot_label} · {candidate.place_name}"
+        for index, candidate in enumerate(candidates, start=1)
+    )
+    db.add(
+        JobLog(
+            user_id=user.id,
+            job_id=job.id,
+            level="info",
+            message=f"Will try {len(candidates)} courts in order: {order}",
         )
     )
     db.commit()
