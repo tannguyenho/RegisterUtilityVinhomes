@@ -69,6 +69,54 @@ class BookingCancelledError(BookingError):
     pass
 
 
+_REASON_MAX = 200
+_CODE_MAX = 40
+
+
+def _clean(value: Any, limit: int) -> str | None:
+    """Keep a short, single-line, printable excerpt of an upstream field."""
+    if value is None:
+        return None
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value))
+    text = " ".join(text.split())[:limit].strip()
+    return text or None
+
+
+class BookingRejectedError(BookingError):
+    """Vinhomes Resident explicitly refused the booking POST with an HTTP 4xx (not 401).
+
+    Only the short ``message`` and ``code``/``error`` fields are kept, trimmed, so the
+    reason can be shown to the user without carrying the response body around.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        upstream_code: str | None = None,
+        upstream_message: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.upstream_code = _clean(upstream_code, _CODE_MAX)
+        self.upstream_message = _clean(upstream_message, _REASON_MAX)
+        text = f"Vinhomes Resident rejected the booking request (HTTP {status_code})"
+        if self.upstream_message:
+            text += f': "{self.upstream_message}"'
+        super().__init__(text)
+
+    @classmethod
+    def from_response(cls, response: requests.Response) -> "BookingRejectedError":
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return cls(response.status_code)
+        code = body.get("code")
+        if code is None:
+            code = body.get("error")
+        return cls(response.status_code, code, body.get("message"))
+
+
 @dataclass(frozen=True)
 class PreparedBooking:
     """Kết quả preflight đã kiểm tra xong: chỉ còn đúng một lệnh POST đặt sân.
@@ -206,7 +254,7 @@ class VinhomesClient:
                 and response is not None
                 and 400 <= response.status_code < 500
             ):
-                raise BookingError("Vinhomes Resident rejected the booking request") from exc
+                raise BookingRejectedError.from_response(response) from exc
             if not retry_safe:
                 raise UnknownSubmissionError("Booking submission outcome is unknown; manual review required") from exc
             # Đường đọc: giữ lại đủ dấu vết để lần ra nguyên nhân. Mã trạng thái
@@ -431,7 +479,6 @@ class VinhomesClient:
         classify_id = config.classify_id
         place_id = cast(int, config.place_id)
         place_utility_id = cast(int, config.place_utility_id)
-        booking_date = self.booking_timestamp(config.booking_date, config.timezone)
         slots = self.booking_times(utility_id, config.booking_date, config.timezone)
         slot = next((item for item in slots if item.id == config.time_constraint_id), None)
         if slot is None:
@@ -479,14 +526,44 @@ class VinhomesClient:
                 f"but the saved selection has {config.resident_ticket}"
             )
 
+        return self.build_prepared(
+            booking_date=config.booking_date,
+            timezone_name=config.timezone,
+            utility_id=utility_id,
+            resident_ticket=config.resident_ticket,
+            time_constraint_id=time_constraint_id,
+            place_id=place_id,
+            selection={
+                "utilityId": utility_id,
+                "timeConstraintId": time_constraint_id,
+                "classifyId": classify_id,
+                "placeId": place_id,
+                "placeUtilityId": place_utility_id,
+            },
+        )
+
+    @classmethod
+    def build_prepared(
+        cls,
+        *,
+        booking_date: str,
+        timezone_name: str,
+        utility_id: int,
+        resident_ticket: int,
+        time_constraint_id: int,
+        place_id: int,
+        selection: dict[str, Any],
+    ) -> PreparedBooking:
+        """Dựng lệnh đặt từ các mã đã biết, không gọi mạng."""
+        booking_epoch = cls.booking_timestamp(booking_date, timezone_name)
         payload: dict[str, Any] = {
             "bookingRequests": [
                 {
-                    "bookingDate": booking_date,
+                    "bookingDate": booking_epoch,
                     "placeId": place_id,
                     "timeConstraintId": time_constraint_id,
                     "utilityId": utility_id,
-                    "residentTicket": config.resident_ticket,
+                    "residentTicket": resident_ticket,
                     "residentChildTicket": None,
                     "guestTicket": None,
                     "guestChildTicket": None,
@@ -496,19 +573,8 @@ class VinhomesClient:
             "vinClubPoint": None,
             "deviceType": "ANDROID",
         }
-        payload["cs"] = self._checksum(
-            [booking_date, place_id, time_constraint_id, utility_id]
-        )
-        return PreparedBooking(
-            payload=payload,
-            selection={
-                "utilityId": utility_id,
-                "timeConstraintId": time_constraint_id,
-                "classifyId": classify_id,
-                "placeId": place_id,
-                "placeUtilityId": place_utility_id,
-            },
-        )
+        payload["cs"] = cls._checksum([booking_epoch, place_id, time_constraint_id, utility_id])
+        return PreparedBooking(payload=payload, selection=dict(selection))
 
     def submit_booking(
         self,
