@@ -4,7 +4,7 @@
 
 - `backend.main:app` is safe to import/start: no upstream authentication or booking occurs at startup. Catalog calls require web login; booking requires a saved exact selection plus `BOOK` confirmation.
 - Every upstream endpoint is production; there is no sandbox. Automated tests must mock `VinhomesClient`, and no test/preview may call live endpoints.
-- The final booking POST is intentionally non-retryable. Transport failure, malformed response, worker death, or an envelope without a booking ID must become `manual_review`, never a second automatic POST.
+- A booking POST is never resent. Transport failure, malformed response, worker death, or a non-success envelope must become `manual_review`, never another automatic POST. The only thing that may follow a POST is a POST for a *different* frozen candidate, and only after an explicit HTTP 4xx rejection (`BookingRejectedError`, never 401).
 - The legacy CLI (`app.py`) and its runtime files (`session.json`, `app.log`) are removed from this branch; the web application is the only entry point.
 - `.env`, `session.json`, and `app.log` remain in Git history on `main` and may contain secrets. Do not read/print them, include values in patches, or migrate legacy tokens. Deleting them here does not remove historical exposure — rotate the credentials.
 
@@ -30,15 +30,16 @@
 
 - Catalog endpoints are explicit read adapters, not a generic upstream proxy. Return allowlisted DTO fields only; do not expose raw provider JSON, tokens, cookies, headers, or exception bodies.
 - “Categories” are derived from optional `utilityGroup` values returned by `GET /utility/v0/utility`; no independent category endpoint is verified.
-- A booking config is incomplete without `utility_id`, `time_constraint_id`, `classify_id`, `place_id`, and `place_utility_id`. Never silently select index zero or substitute a different result.
+- `BookingConfig.is_complete` is the definition of a bookable selection: `booking_date`, `utility_id`, 1–5 prioritised `time_constraint_ids` (the first mirrors `time_constraint_id`), and either `place_mode="auto"` or both `place_id` and `place_utility_id`. Never silently select index zero or substitute a different result; `place_mode="auto"` (try every court in Vinhomes order) is the one exception and only an explicit user tap turns it on.
 - Monthly-ticket mode is intentionally unsupported. Do not add it to DTOs, persistence, jobs, or UI; the two required upstream query parameters stay hardcoded to `false` inside `VinhomesClient`.
-- Revalidate every exact ID immediately before booking and verify place/place-utility consistency. If a resource disappears, fail preflight without submitting.
+- IDs are read fresh from Vinhomes when a job is armed (`backend/candidates.py:build_candidates`) and frozen on the job as an ordered `candidates` list (slot priority, then Vinhomes court order, max 20). Vinhomes answers HTTP 400 before opening and is slow at opening, so the worker does not re-read before POSTing; a wrong ID is rejected by Vinhomes, not booked. Slot and court IDs have been observed stable across dates; when the target date is not readable yet the builder uses today's catalog and shifts `from_time`.
 - Timestamps use an explicit IANA timezone (default `Asia/Ho_Chi_Minh`) and are persisted as UTC instants. Do not reintroduce host-local naive conversion from legacy code.
 
 ## Job Semantics
 
 - Job creation uses a per-user idempotency key and freezes an immutable selection snapshot. Editing defaults later must not change an armed job.
 - A scheduled job's first attempt is claimed `BOOKING_PREPARE_LEAD_SECONDS` (default 45, max 120) early: `VinhomesClient.prepare_booking` runs the whole preflight, the worker waits (polling stop every 0.5s), and only `submit_booking` runs at `scheduled_for`. A failed early preflight falls back to the full `book()` at the scheduled time. No POST and no retry ever starts before `scheduled_for`; a worker shutdown during the wait re-arms the job.
+- Jobs with `candidates` skip the early preflight and send candidate #1 at `scheduled_for` (+`BOOKING_FIRE_OFFSET_MS`, default 0, ±2000). Each explicit 4xx is logged with Vinhomes' trimmed reason and the next candidate is sent immediately, each through the stop gate (`_submission_gate` → `submitting`, `_reopen_after_rejection` → `running`). When the list is exhausted one `places` re-read per slot classifies each rejected court: full/missing → `taken` (never resent); still free or unreadable → `unclear`, retried after 1s only within 60s of opening; otherwise the job `failed`. Hard cap: 20 POSTs per job. A 4xx never schedules `retry_wait`. Jobs without `candidates` (armed before this change) keep the legacy path.
 - Retry only preflight/read failures. Jobs stop after 30 attempts or two hours. `manual_review` blocks another job for the same upstream account until explicitly resolved.
 - Stop and final submission share a database gate. If stop commits first, no POST begins; after state becomes `submitting`, stop cannot interrupt the HTTP request.
 - Worker recovery may retry expired `running` preflight leases, but expired `submitting` jobs must become `manual_review`.
