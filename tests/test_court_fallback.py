@@ -68,7 +68,33 @@ class ClientRejectionTests(unittest.TestCase):
             client._request("POST", "/x", retry_safe=False, json={})
         self.assertIsNone(ctx.exception.upstream_message)
         self.assertIsNone(ctx.exception.upstream_code)
-        self.assertEqual(str(ctx.exception), "Vinhomes Resident rejected the booking request (HTTP 403)")
+        self.assertEqual(
+            str(ctx.exception), "Vinhomes Resident rejected the booking request (HTTP 403; text/html)"
+        )
+
+    def test_rejection_names_the_vinhomes_error_and_response_shape_only(self) -> None:
+        body = {"timestamp": "2026-12-19T01:30:01.123+00:00", "status": 403, "error": "Forbidden",
+                "path": "/utility/v0/customer-utility/booking"}
+        client = self._post_with(403, json.dumps(body))
+        client.http.request.return_value.headers["server"] = "nginx/1.25"
+        with self.assertRaises(BookingRejectedError) as ctx:
+            client._request("POST", "/x", retry_safe=False, json={})
+        text = str(ctx.exception)
+        self.assertIn('HTTP 403, code "Forbidden"', text)
+        self.assertIn("JSON keys: error, path, status, timestamp", text)
+        self.assertIn('server "nginx/1.25"', text)
+        self.assertNotIn("2026-12-19T01:30:01", text)
+        self.assertNotIn("customer-utility", text)
+
+    def test_app_version_headers_come_from_the_environment(self) -> None:
+        with patch.dict(os.environ, {"APP_VERSION_NAME": "1.6.2", "APP_USER_AGENT": "Dart/3.10 (dart:io)"}):
+            headers = VinhomesClient(access_token="a").headers
+        self.assertEqual(headers["app-version-name"], "1.6.2")
+        self.assertEqual(headers["user-agent"], "Dart/3.10 (dart:io)")
+        with patch.dict(os.environ, {"APP_VERSION_NAME": " ", "APP_USER_AGENT": ""}):
+            headers = VinhomesClient(access_token="a").headers
+        self.assertEqual(headers["app-version-name"], "1.5.7")
+        self.assertEqual(headers["user-agent"], "Dart/3.9 (dart:io)")
 
     def test_unauthorized_post_is_still_unknown_submission(self) -> None:
         client = self._post_with(401, "{}")
@@ -439,6 +465,19 @@ class CandidateRunTests(unittest.TestCase):
         logs = self._logs(job_id)
         self.assertTrue(any("Sân đã được đặt" in m and "Tennis 02" in m for m in logs))
         self.assertEqual(job.submission_count, 2)
+
+    def test_forbidden_stops_after_the_first_request(self) -> None:
+        # 19/12: every court, free or not, got HTTP 403 — Vinhomes refused the request
+        # itself, so trying more courts only makes the account look like a bot.
+        job_id = self._job([_cand(8, 1153, "Tennis 01"), _cand(8, 1155, "Tennis 02")])
+        client = self._client([BookingRejectedError(403, "Forbidden")])
+        self._run(job_id, client)
+        job = self._get(job_id)
+        self.assertEqual(len(client.sent), 1)
+        self.assertEqual(job.state, "failed")
+        self.assertIn("HTTP 403", job.result_message)
+        self.assertIn("no further request", job.result_message)
+        client.places.assert_not_called()
 
     def test_next_slot_is_tried_after_the_first_slot_runs_out(self) -> None:
         job_id = self._job([_cand(8, 1153, "Tennis 01"), _cand(7, 1160, "Tennis 05")])

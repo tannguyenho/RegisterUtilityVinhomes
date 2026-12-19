@@ -439,6 +439,14 @@ class JobRunner:
                 except BookingRejectedError as exc:
                     outcomes[index] = "rejected"
                     last_reason = exc.upstream_message or str(exc)
+                    if exc.status_code == 403:
+                        # Vinhomes refused the request itself, not this court (19/12: every
+                        # court, free or not, got 403). More attempts only look like a bot.
+                        self._reopen_after_rejection(job.id, outcomes, f"Rejected {label} ({exc}) → stopping")
+                        raise CandidatesExhausted(
+                            f"Vinhomes Resident refused the booking request itself ({exc}); "
+                            "no further request sent. Book in the Vinhomes app instead."
+                        )
                     following = (
                         f"trying {candidates[order[position + 1]].place_name}"
                         if position + 1 < len(order)

@@ -1,4 +1,5 @@
 import hashlib
+import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import cast
@@ -69,6 +70,9 @@ class BookingCancelledError(BookingError):
     pass
 
 
+DEFAULT_USER_AGENT = "Dart/3.9 (dart:io)"
+DEFAULT_APP_VERSION = "1.5.7"
+
 _REASON_MAX = 200
 _CODE_MAX = 40
 
@@ -86,7 +90,9 @@ class BookingRejectedError(BookingError):
     """Vinhomes Resident explicitly refused the booking POST with an HTTP 4xx (not 401).
 
     Only the short ``message`` and ``code``/``error`` fields are kept, trimmed, so the
-    reason can be shown to the user without carrying the response body around.
+    reason can be shown to the user without carrying the response body around. To tell
+    an application refusal from a gateway block, the response *shape* is kept too: the
+    JSON field names (never their values), or the content type, and the ``Server`` header.
     """
 
     def __init__(
@@ -94,27 +100,42 @@ class BookingRejectedError(BookingError):
         status_code: int,
         upstream_code: str | None = None,
         upstream_message: str | None = None,
+        *,
+        json_keys: list[str] | None = None,
+        content_type: str | None = None,
+        server: str | None = None,
     ) -> None:
         self.status_code = status_code
         self.upstream_code = _clean(upstream_code, _CODE_MAX)
         self.upstream_message = _clean(upstream_message, _REASON_MAX)
-        text = f"Vinhomes Resident rejected the booking request (HTTP {status_code})"
+        details = [f"HTTP {status_code}"]
+        if self.upstream_code:
+            details[0] += f', code "{self.upstream_code}"'
+        if json_keys:
+            names = [name for name in (_clean(key, 30) for key in sorted(json_keys)[:10]) if name]
+            details.append("JSON keys: " + ", ".join(names))
+        elif content_type:
+            details.append(_clean(content_type.split(";")[0], 40) or "")
+        if server:
+            details.append(f'server "{_clean(server, 40)}"')
+        text = f"Vinhomes Resident rejected the booking request ({'; '.join(d for d in details if d)})"
         if self.upstream_message:
             text += f': "{self.upstream_message}"'
         super().__init__(text)
 
     @classmethod
     def from_response(cls, response: requests.Response) -> "BookingRejectedError":
+        server = response.headers.get("server")
         try:
             body = response.json()
         except ValueError:
             body = None
         if not isinstance(body, dict):
-            return cls(response.status_code)
+            return cls(response.status_code, content_type=response.headers.get("content-type"), server=server)
         code = body.get("code")
         if code is None:
             code = body.get("error")
-        return cls(response.status_code, code, body.get("message"))
+        return cls(response.status_code, code, body.get("message"), json_keys=list(body), server=server)
 
 
 @dataclass(frozen=True)
@@ -171,8 +192,10 @@ class VinhomesClient:
         self.password = password
         self.refresh_token_value = refresh_token
         self.headers = {
-            "user-agent": "Dart/3.9 (dart:io)",
-            "app-version-name": "1.5.7",
+            # Overridable so the tool can present the app version residents actually run;
+            # Vinhomes may refuse bookings from an outdated app while still serving reads.
+            "user-agent": (os.getenv("APP_USER_AGENT") or "").strip() or DEFAULT_USER_AGENT,
+            "app-version-name": (os.getenv("APP_VERSION_NAME") or "").strip() or DEFAULT_APP_VERSION,
             "device-inf": device_inf,
             "accept-language": "vi",
             "accept-encoding": "gzip",

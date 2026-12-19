@@ -53,6 +53,6 @@ Dev runs two processes: `python3 -m uvicorn backend.main:app --reload` (port 800
 
 ## Environment variables
 
-Device headers use legacy `device-inf` / `device-id` names first, then Heroku-safe `DEVICE_INF` / `DEVICE_ID` aliases (`backend/auth.py`). Other keys: `APP_ENV`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, `COOKIE_SECURE`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, `REGISTRATION_MODE`, `ALLOWED_USERNAMES`, `ALLOWED_UPSTREAM_SUBJECTS`, `RUN_JOB_WORKER_IN_WEB`, `AUTO_CREATE_SCHEMA`.
+Device headers use legacy `device-inf` / `device-id` names first, then Heroku-safe `DEVICE_INF` / `DEVICE_ID` aliases (`backend/auth.py`). Other keys: `APP_ENV`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, `COOKIE_SECURE`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, `REGISTRATION_MODE`, `ALLOWED_USERNAMES`, `ALLOWED_UPSTREAM_SUBJECTS`, `RUN_JOB_WORKER_IN_WEB`, `AUTO_CREATE_SCHEMA`. `APP_VERSION_NAME` / `APP_USER_AGENT` override the `app-version-name` / `user-agent` headers sent to Vinhomes (defaults `1.5.7` / `Dart/3.9 (dart:io)`); set them to the version of the Vinhomes Resident app residents run.
 
 Compose must be run as `docker compose --env-file .env.production ...`; without the flag, interpolation picks up the legacy root `.env`.
