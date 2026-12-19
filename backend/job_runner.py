@@ -1,24 +1,68 @@
 import asyncio
 import json
+import os
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 
 from backend.auth import account_client
 from backend.database import SessionLocal
 from backend.db_models import BookingJob, JobLog, ProviderAccount, utc_now
-from backend.models import BookingConfig
+from backend.models import BookingCandidate, BookingConfig
 from backend.vinhomes_client import (
     AuthenticationError,
     BookingCancelledError,
     BookingError,
+    BookingRejectedError,
+    PreparedBooking,
+    VinhomesClient,
     UnknownSubmissionError,
 )
 
 MAX_ATTEMPTS = 30
 LEASE_SECONDS = 300
+# A scheduled job is claimed this many seconds early so every preflight read
+# (token refresh, slot, place, ticket info) is done before the opening time and
+# only the booking POST remains at the scheduled instant.
+PREPARE_LEAD_SECONDS = max(0, min(120, int(os.getenv("BOOKING_PREPARE_LEAD_SECONDS", "45"))))
+# How often a waiting job re-reads the stop flag.
+CANCEL_POLL_SECONDS = 0.5
+# Jobs with a frozen candidate list send at most this many booking POSTs, one at a time,
+# each only after the previous one was explicitly rejected (HTTP 4xx).
+MAX_SUBMISSIONS = 20
+# Courts that still look free after a rejection are retried only this long after the
+# opening time (clock skew, or Vinhomes opening a few seconds late).
+GRACE_SECONDS = 60
+ROUND_PAUSE_SECONDS = 1.0
+
+
+def _fire_offset() -> timedelta:
+    try:
+        milliseconds = int(os.getenv("BOOKING_FIRE_OFFSET_MS", "0"))
+    except ValueError:
+        milliseconds = 0
+    return timedelta(milliseconds=max(-2000, min(2000, milliseconds)))
+
+
+FIRE_OFFSET = _fire_offset()
+STOPPED_AFTER_REJECTION = "Stopped after a rejected attempt; no further request sent."
+
+
+class CandidatesExhausted(Exception):
+    """No candidate is left to try; the job ends as failed without another request."""
+
+
+class SubmissionStateLost(Exception):
+    """The row left ``submitting`` while a request was in flight (recovery or an operator
+    moved it). Whatever it now says wins: send nothing more and leave the row as it is."""
+
+
+class WorkerStopping(Exception):
+    """The worker is shutting down while a claimed job waits for its start time."""
 
 
 def _utc(value: datetime) -> datetime:
@@ -69,14 +113,18 @@ class JobRunner:
         self.worker_id = secrets.token_urlsafe(12)
         self.task: asyncio.Task[None] | None = None
         self.stop_event = asyncio.Event()
+        # Seen by the worker thread while a job waits for its start time.
+        self.halt = threading.Event()
 
     def start(self) -> None:
         if self.task is None or self.task.done():
             self.stop_event = asyncio.Event()
+            self.halt = threading.Event()
             self.task = asyncio.create_task(self._loop())
 
     async def stop(self) -> None:
         self.stop_event.set()
+        self.halt.set()
         if self.task and not self.task.done():
             await self.task
 
@@ -103,8 +151,19 @@ class JobRunner:
             candidate = db.scalar(
                 select(BookingJob.id)
                 .where(
-                    BookingJob.state.in_(["scheduled", "retry_wait"]),
-                    BookingJob.next_attempt_at <= now,
+                    or_(
+                        and_(
+                            BookingJob.state.in_(["scheduled", "retry_wait"]),
+                            BookingJob.next_attempt_at <= now,
+                        ),
+                        # First attempt only: claim early to prepare before the
+                        # opening time. Retries never start early.
+                        and_(
+                            BookingJob.state == "scheduled",
+                            BookingJob.attempt_count == 0,
+                            BookingJob.next_attempt_at <= now + timedelta(seconds=PREPARE_LEAD_SECONDS),
+                        ),
+                    ),
                     BookingJob.cancel_requested_at.is_(None),
                 )
                 .order_by(BookingJob.next_attempt_at, BookingJob.id)
@@ -194,12 +253,35 @@ class JobRunner:
             if account is None:
                 self._finish_error(db, job, "Provider account is unavailable.", terminal=True)
                 return
+            job_id = job.id
+            fire_at = _utc(job.next_attempt_at)
             try:
-                client = account_client(db, account)
-                result = client.book(
-                    _config(job),
-                    before_submit=lambda: self._submission_gate(job.id),
+                # Claimed before the opening: renew the Vinhomes session now, while it is
+                # quiet, so no token expires mid-run (production lost both 16/12 and 18/12
+                # runs to a token that died ~2 minutes after 08:30).
+                client = account_client(
+                    db,
+                    account,
+                    refresh_ahead=fire_at > utc_now(),
+                    on_refresh_failure=lambda reason: self._log(
+                        db,
+                        job,
+                        "warning",
+                        f"Could not renew the Vinhomes Resident session before the opening ({reason}); "
+                        "using the current one.",
+                    ),
                 )
+                gate = lambda: self._submission_gate(job_id)  # noqa: E731
+                if job.candidates:
+                    # Every ID was read when the job was armed: send at the opening
+                    # instant without any read in front of the first POST.
+                    db.commit()
+                    self._wait_until(job_id, fire_at + FIRE_OFFSET)
+                    result = self._run_candidates(job, client)
+                elif fire_at > utc_now():
+                    result = self._prepare_then_fire(db, job, client, fire_at, gate)
+                else:
+                    result = client.book(_config(job), before_submit=gate)
                 db.refresh(job)
                 if _success(result):
                     job.state = "succeeded"
@@ -245,16 +327,239 @@ class JobRunner:
                 job.claimed_by = None
                 self._log(db, job, "error", job.result_message)
                 db.commit()
+            except SubmissionStateLost:
+                # Another actor (recovery → manual_review) owns the row now; do not overwrite it.
+                db.rollback()
+            except CandidatesExhausted as exc:
+                db.refresh(job)
+                self._finish_error(db, job, str(exc), terminal=True)
             except BookingCancelledError:
                 db.refresh(job)
                 job.state = "cancelled"
-                job.result_message = "Cancelled before the booking request was submitted."
+                job.result_message = (
+                    STOPPED_AFTER_REJECTION
+                    if job.submission_count
+                    else "Cancelled before the booking request was submitted."
+                )
                 job.lease_until = None
                 job.claimed_by = None
                 self._log(db, job, "info", job.result_message)
                 db.commit()
+            except WorkerStopping:
+                # Nothing was sent. Hand the job back so the next worker runs it
+                # at its scheduled time through the normal path.
+                db.refresh(job)
+                job.state = "scheduled"
+                job.lease_until = None
+                job.claimed_by = None
+                job.result_message = "Worker restarted before the scheduled time; the job is still armed."
+                self._log(db, job, "warning", job.result_message)
+                db.commit()
             except BookingError as exc:
                 self._retry_or_fail(db, job, str(exc))
+        finally:
+            db.close()
+
+    def _prepare_then_fire(
+        self,
+        db,
+        job: BookingJob,
+        client,
+        fire_at: datetime,
+        gate,
+    ) -> dict[str, Any]:
+        """Preflight before the start time, then send only the POST at ``fire_at``.
+
+        If the early preflight fails (for example Vinhomes Resident does not list
+        the slot until it opens), nothing is lost: the full preflight runs again
+        at ``fire_at``, exactly as a job without early claiming would.
+        """
+        config = _config(job)
+        prepared: PreparedBooking | None = None
+        try:
+            prepared = client.prepare_booking(config)
+            self._log(
+                db,
+                job,
+                "info",
+                "Preflight finished early; only the booking request is left for the scheduled time.",
+            )
+        except AuthenticationError:
+            raise
+        except BookingError as exc:
+            self._log(
+                db,
+                job,
+                "warning",
+                f"Early preflight failed; it will run again at the scheduled time: {exc}",
+            )
+        # End the transaction so no row lock or idle transaction is held while waiting.
+        db.commit()
+        self._wait_until(job.id, fire_at)
+        if prepared is not None:
+            return client.submit_booking(prepared, before_submit=gate)
+        return client.book(config, before_submit=gate)
+
+    def _run_candidates(self, job: BookingJob, client) -> dict[str, Any]:
+        """Send the frozen candidates in order until one is accepted.
+
+        A new POST starts only after the previous one was explicitly rejected (HTTP
+        4xx). Anything ambiguous propagates and ends the job in manual review.
+        """
+        candidates = [BookingCandidate(**item) for item in json.loads(job.candidates or "[]")]
+        outcomes: list[str] = json.loads(job.candidate_outcomes) if job.candidate_outcomes else []
+        if len(outcomes) != len(candidates):
+            outcomes = ["pending"] * len(candidates)
+        grace_until = _utc(job.scheduled_for) + FIRE_OFFSET + timedelta(seconds=GRACE_SECONDS)
+        last_reason: str | None = None
+        while True:
+            order = [index for index, outcome in enumerate(outcomes) if outcome in ("pending", "unclear")]
+            for position, index in enumerate(order):
+                candidate = candidates[index]
+                label = f"{candidate.slot_label} · {candidate.place_name}"
+                prepared = VinhomesClient.build_prepared(
+                    booking_date=job.booking_date,
+                    timezone_name=job.timezone,
+                    utility_id=job.utility_id,
+                    resident_ticket=job.resident_ticket,
+                    time_constraint_id=candidate.time_constraint_id,
+                    place_id=candidate.place_id,
+                    selection={
+                        "utilityId": job.utility_id,
+                        "timeConstraintId": candidate.time_constraint_id,
+                        "placeId": candidate.place_id,
+                        "placeUtilityId": candidate.place_utility_id,
+                    },
+                )
+                try:
+                    return client.submit_booking(
+                        prepared,
+                        before_submit=lambda: self._submission_gate(job.id, label),
+                    )
+                except BookingRejectedError as exc:
+                    outcomes[index] = "rejected"
+                    last_reason = exc.upstream_message or str(exc)
+                    if exc.status_code == 403:
+                        # Vinhomes refused the request itself, not this court (19/12: every
+                        # court, free or not, got 403). More attempts only look like a bot.
+                        self._reopen_after_rejection(job.id, outcomes, f"Rejected {label} ({exc}) → stopping")
+                        raise CandidatesExhausted(
+                            f"Vinhomes Resident refused the booking request itself ({exc}); "
+                            "no further request sent. Book in the Vinhomes app instead."
+                        )
+                    following = (
+                        f"trying {candidates[order[position + 1]].place_name}"
+                        if position + 1 < len(order)
+                        else "no courts left this round"
+                    )
+                    self._reopen_after_rejection(
+                        job.id, outcomes, f"Rejected {label} ({exc}) → {following}"
+                    )
+            self._classify(job, client, candidates, outcomes)
+            taken = outcomes.count("taken")
+            unclear = outcomes.count("unclear")
+            self._save_outcomes(
+                job.id, outcomes, f"Round finished: {taken} courts taken, {unclear} still look free."
+            )
+            if not unclear:
+                raise CandidatesExhausted("Tried every court in every chosen slot; none could be booked.")
+            if utc_now() >= grace_until:
+                raise CandidatesExhausted(
+                    f'Vinhomes Resident kept rejecting courts that still look free. Last reason: "{last_reason}"'
+                )
+            self._wait_until(job.id, utc_now() + timedelta(seconds=ROUND_PAUSE_SECONDS))
+
+    @staticmethod
+    def _classify(job: BookingJob, client, candidates: list[BookingCandidate], outcomes: list[str]) -> None:
+        """Re-read each slot once: a rejected court that is now full or gone was taken."""
+        slot_ids = list(
+            dict.fromkeys(
+                candidates[index].time_constraint_id
+                for index, outcome in enumerate(outcomes)
+                if outcome == "rejected"
+            )
+        )
+        for slot_id in slot_ids:
+            indexes = [
+                index
+                for index, outcome in enumerate(outcomes)
+                if outcome == "rejected" and candidates[index].time_constraint_id == slot_id
+            ]
+            try:
+                places = client.places(job.utility_id, None, candidates[indexes[0]].from_time, slot_id)
+            except Exception:  # noqa: BLE001 - an unreadable answer must never strand the job
+                for index in indexes:
+                    outcomes[index] = "unclear"
+                continue
+            by_id = {place.id: place for place in places}
+            for index in indexes:
+                place = by_id.get(candidates[index].place_id)
+                outcomes[index] = "taken" if place is None or place.is_full else "unclear"
+
+    @staticmethod
+    def _reopen_after_rejection(job_id: int, outcomes: list[str], message: str) -> None:
+        """After an explicit rejection, hand the job back to ``running`` unless it was stopped."""
+        db = SessionLocal()
+        try:
+            job = db.scalar(select(BookingJob).where(BookingJob.id == job_id).with_for_update())
+            if job is None:
+                raise BookingCancelledError("Booking job disappeared")
+            if job.state != "submitting":
+                db.add(JobLog(user_id=job.user_id, job_id=job.id, level="warning", message=(
+                    f"{message.split(' → ')[0]}; the job is now {job.state}, so no further request is sent."
+                )))
+                db.commit()
+                raise SubmissionStateLost(job.state)
+            job.candidate_outcomes = json.dumps(outcomes)
+            db.add(JobLog(user_id=job.user_id, job_id=job.id, level="warning", message=message))
+            if job.cancel_requested_at is not None:
+                job.state = "cancelled"
+                job.result_message = STOPPED_AFTER_REJECTION
+                job.lease_until = None
+                job.claimed_by = None
+                db.commit()
+                raise BookingCancelledError(STOPPED_AFTER_REJECTION)
+            job.state = "running"
+            job.lease_until = utc_now() + timedelta(seconds=LEASE_SECONDS)
+            db.commit()
+        finally:
+            db.close()
+
+    @staticmethod
+    def _save_outcomes(job_id: int, outcomes: list[str], message: str) -> None:
+        db = SessionLocal()
+        try:
+            job = db.get(BookingJob, job_id)
+            if job is None:
+                return
+            job.candidate_outcomes = json.dumps(outcomes)
+            db.add(JobLog(user_id=job.user_id, job_id=job.id, level="info", message=message))
+            db.commit()
+        finally:
+            db.close()
+
+    def _wait_until(self, job_id: int, fire_at: datetime) -> None:
+        """Sleep until ``fire_at``; stop early if the job is cancelled or the worker halts."""
+        next_check = 0.0
+        while True:
+            remaining = (fire_at - utc_now()).total_seconds()
+            if remaining <= 0:
+                return
+            if self.halt.is_set():
+                raise WorkerStopping()
+            if time.monotonic() >= next_check:
+                if self._cancel_requested(job_id):
+                    raise BookingCancelledError("Booking was cancelled before submission")
+                next_check = time.monotonic() + CANCEL_POLL_SECONDS
+            # Short sleeps near the deadline keep the POST within a few ms of it.
+            time.sleep(min(remaining, 0.05 if remaining < 1 else 0.25))
+
+    @staticmethod
+    def _cancel_requested(job_id: int) -> bool:
+        db = SessionLocal()
+        try:
+            job = db.get(BookingJob, job_id)
+            return job is None or job.cancel_requested_at is not None
         finally:
             db.close()
 
@@ -273,7 +578,12 @@ class JobRunner:
         else:
             job.state = "retry_wait"
             job.last_error = message
-            job.next_attempt_at = utc_now() + timedelta(seconds=job.retry_interval_seconds)
+            # A job claimed early can fail before its start time; its retry must
+            # still never run before the scheduled instant.
+            job.next_attempt_at = max(
+                utc_now() + timedelta(seconds=job.retry_interval_seconds),
+                _utc(job.scheduled_for),
+            )
             self._log(db, job, "warning", f"Attempt failed; retry scheduled: {message}")
         job.lease_until = None
         job.claimed_by = None
@@ -293,7 +603,7 @@ class JobRunner:
         db.add(JobLog(user_id=job.user_id, job_id=job.id, level=level, message=message))
 
     @staticmethod
-    def _submission_gate(job_id: int) -> None:
+    def _submission_gate(job_id: int, label: str | None = None) -> None:
         db = SessionLocal()
         try:
             job = db.scalar(
@@ -303,14 +613,22 @@ class JobRunner:
                 raise BookingCancelledError("Booking was cancelled before submission")
             if job.state != "running":
                 raise BookingCancelledError("Booking is no longer eligible for submission")
+            if job.candidates and (job.submission_count or 0) >= MAX_SUBMISSIONS:
+                raise CandidatesExhausted(
+                    f"Reached the limit of {MAX_SUBMISSIONS} booking requests for this job; none was accepted."
+                )
             job.state = "submitting"
+            job.submission_count = (job.submission_count or 0) + 1
             job.lease_until = utc_now() + timedelta(seconds=60)
+            started = "Final submission started"
+            if label:
+                started += f" for {label}"
             db.add(
                 JobLog(
                     user_id=job.user_id,
                     job_id=job.id,
                     level="warning",
-                    message="Final submission started; a stop request can no longer interrupt it.",
+                    message=f"{started}; a stop request can no longer interrupt it.",
                 )
             )
             db.commit()

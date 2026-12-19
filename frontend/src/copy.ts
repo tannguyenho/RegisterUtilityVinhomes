@@ -3,7 +3,9 @@
    danh xưng thống nhất là "bạn" (quyết định cho bản chạy thật, thay cho "cô" trong bản thiết kế),
    hoặc bỏ hẳn chủ ngữ khi câu vẫn tự nhiên. */
 
-export const PRODUCT_NAME = "CourtKeeper";
+export const PRODUCT_NAME = "Vinhome Register";
+export const UNOFFICIAL_NOTICE = "Công cụ không chính thức, không trực thuộc Vinhomes.";
+export const USER_RESPONSIBILITY_NOTICE = "Bạn tự chịu trách nhiệm với các lịch đặt đã kích hoạt.";
 export type JobState =
   | "scheduled"
   | "retry_wait"
@@ -97,3 +99,23 @@ export function isActiveState(state: string): boolean {
 export function isStoppable(state: string): boolean {
   return isActiveState(state) && state !== "submitting";
 }
+
+/* ---- Nhiều khung giờ & sân tự động ---- */
+export const MAX_SLOTS = 5;
+/** Số thứ tự ưu tiên — hiện bằng chữ số, không chỉ bằng màu. */
+export const PRIORITY_MARKS = ["①", "②", "③", "④", "⑤"];
+export const SLOT_PRIORITY_TITLE = "Thứ tự ưu tiên";
+export const SLOT_PRIORITY_HINT =
+  "Hết sân ở khung trên thì tự chuyển sang khung dưới. Chạm thêm khung giờ để làm dự phòng.";
+export const SLOT_LIMIT_HINT = `Chọn tối đa ${MAX_SLOTS} khung giờ.`;
+export const COURT_AUTO_TITLE = "Tự động — sân nào còn trống";
+export const COURT_AUTO_DETAIL =
+  "Gửi lần lượt theo thứ tự Vinhomes; bị từ chối thì chuyển ngay sân khác.";
+export const COURT_AUTO_SUMMARY = "Tự động (mọi sân, theo thứ tự Vinhomes)";
+export const CANDIDATES_TITLE = "Sẽ thử lần lượt";
+
+/** Dừng sau khi đã có yêu cầu bị Vinhomes từ chối — không được nói "chưa gửi yêu cầu nào". */
+export function stoppedAfterRequests(count: number): string {
+  return `Bạn dừng lượt này sau ${count} yêu cầu bị từ chối; không gửi thêm yêu cầu nào.`;
+}
+export const STOPPED_BEFORE_REQUEST = "Bạn dừng lượt này, chưa gửi yêu cầu nào.";

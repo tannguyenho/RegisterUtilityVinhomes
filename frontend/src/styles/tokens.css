@@ -12,18 +12,19 @@
   --ink-4: #8a9a91; /* chỉ cho chữ ≥18px hoặc icon phụ trợ */
   --border: #d6e0da;
   --border-strong: #b9c9c0;
-  --brand: #1d7a55;
-  --brand-press: #14573c;
+  /* Evergreen courtyard green + warm terracotta: a residential wayfinding palette. */
+  --brand: #157a61;
+  --brand-press: #0d5545;
   /* Chữ/icon nằm trên nền brand. Không hardcode #fff: ở dark theme
      brand là xanh sáng, và ở canh đêm brand là hổ phách — trắng trên
      hổ phách chỉ đạt 1.78:1, không đọc được. */
   --on-brand: #fff;
-  --brand-tint: #dce8e0;
-  --brand-wash: #f0f7f2;
+  --brand-tint: #d7ebe4;
+  --brand-wash: #eff8f5;
   --info: #2e5c8a;
   --info-tint: #e7eef6;
-  --attn: #9a5b2e;
-  --attn-tint: #fbf0e7;
+  --attn: #a4572f;
+  --attn-tint: #fbefe7;
   --danger: #b4342b;
   --danger-tint: #fcedeb;
   --ok: #1d7a55;
@@ -43,6 +44,7 @@
 
   /* chữ */
   --font: "Lexend", system-ui, sans-serif;
+  --font-display: "Space Grotesk", "Lexend", system-ui, sans-serif;
   --font-mono: "Space Grotesk", ui-monospace, Menlo, monospace;
   --fs-display: 2.75rem;
   --fs-h1: 1.75rem;

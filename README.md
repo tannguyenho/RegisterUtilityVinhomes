@@ -1,167 +1,536 @@
-# CourtKeeper
+# Vinhome Register
 
-An unofficial FastAPI + React control panel for browsing Vinhomes Resident utility data and scheduling or immediately running an exact booking selection.
+Ứng dụng web **không chính thức** giúp cư dân Vinhomes xem tiện ích, chọn chính xác ngày/giờ/sân và hẹn hệ thống gửi yêu cầu đặt chỗ.
 
-The name is the product's promise: it keeps watch for the court you want and holds it the moment booking opens, so nobody has to be awake at 06:00. The Vietnamese interface calls it CourtKeeper too — the brand string lives in `frontend/src/copy.ts:PRODUCT_NAME` and nowhere else.
+> Không thuộc, không được Vinhomes xác nhận hoặc vận hành. Ứng dụng gọi **API production thật** của Vinhomes Resident; không có sandbox.
 
-The web application provides:
+## Tính năng
 
-- Server-side Vinhomes login; passwords are never persisted.
-- Encrypted upstream access and refresh tokens.
-- Opaque `HttpOnly` browser sessions with CSRF protection.
-- Tenant-scoped booking configuration, jobs, and persistent logs.
-- Read-only catalog pages for utility groups, utilities, booking times, classifies, places, and ticket information.
-- Exact booking snapshots using selected utility, slot, classify, place, and place-utility IDs.
-- A manual “run immediately” action that bypasses the saved schedule while retaining the same durable job and submission safeguards.
-- Monthly-ticket mode is intentionally not exposed; all upstream catalog requests use the normal ticket mode.
-- Responsive desktop/mobile navigation, skeleton loading, empty/error states, and reduced-motion support.
-- Safe handling of ambiguous booking responses: the job enters manual review and is not automatically submitted again.
+- Đăng nhập Vinhomes Resident phía server; mật khẩu không được lưu.
+- Session trình duyệt opaque, cookie `HttpOnly`, CSRF protection.
+- Mã hóa access/refresh token trước khi lưu.
+- Khám phá tiện ích, khung giờ, loại sân và sân cụ thể.
+- Lưu cấu hình đặt chỗ theo từng tài khoản.
+- Hẹn giờ hoặc gửi ngay với xác nhận gõ `BOOK`.
+- Chỉ retry lỗi kiểm tra dữ liệu; không tự gửi lại booking POST mơ hồ.
+- Kết quả không rõ ràng chuyển sang `manual_review`, yêu cầu kiểm tra trong app Vinhomes Resident.
+- Lịch sử lượt đặt, log an toàn, trạng thái loading/error/empty responsive mobile.
+- Supabase PostgreSQL được dùng qua SQLAlchemy; không cần Supabase JS hoặc Supabase Auth.
 
-This project is not affiliated with, endorsed by, or operated by Vinhomes.
+## 1. Yêu cầu hệ thống
 
-## Safety
-
-The application calls production Vinhomes endpoints. There is no sandbox.
-
-- Starting FastAPI or the React development server does not authenticate or book anything.
-- Catalog reads begin only after the user signs in.
-- A booking job requires a complete saved selection and the literal confirmation `BOOK`.
-- The final booking `POST` is sent once per authorized attempt and is never retried after an ambiguous transport or response failure.
-- Automated tests mock all upstream behavior and never contact Vinhomes.
-
-## Local Development
-
-Requirements:
+### Phát triển local
 
 - Python 3.10+
 - Node.js 20+
+- npm
+- Git
 
-Install dependencies:
+### Production Docker
+
+- Docker Engine
+- Docker Compose v2
+- Một domain trỏ DNS về máy chủ
+- HTTPS cho domain (Caddy tự xin chứng chỉ)
+
+### Production Wasmer
+
+- Tài khoản Wasmer
+- Wasmer CLI 7+
+- Supabase PostgreSQL hoặc PostgreSQL tương thích
+- Hai device header hợp lệ cho Vinhomes Resident
+
+## 2. Cài đặt từ GitHub
+
+Repository hiện ở chế độ private:
 
 ```bash
-python3 -m pip install -r requirements.txt
-npm --prefix frontend install
+git clone https://github.com/Superherokiner/vinhome-register.git
+cd vinhome-register
 ```
 
-Copy the non-secret template and set the Vinhomes device headers:
+Nếu repository private, đăng nhập GitHub trước bằng GitHub CLI hoặc dùng SSH:
+
+```bash
+gh auth login
+gh repo clone Superherokiner/vinhome-register
+cd vinhome-register
+```
+
+## 3. Chạy local
+
+### 3.1. Cài backend
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate              # Windows PowerShell: .venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+### 3.2. Cài frontend
+
+```bash
+npm --prefix frontend ci
+```
+
+### 3.3. Tạo biến môi trường
 
 ```bash
 cp .env.example .env
 ```
 
-Do not add Vinhomes username/password to the web configuration. Users enter them on `/login`; the password exists only for the upstream login request and is not stored.
+Mở `.env`, thay `device-inf` và `device-id` bằng giá trị hợp lệ của deployment. Không commit `.env`.
 
-Start the backend and frontend in separate terminals:
+Các biến local chính:
+
+```dotenv
+APP_ENV=development
+DATABASE_URL=sqlite:///./control_panel.db
+TOKEN_ENCRYPTION_KEY=
+COOKIE_SECURE=0
+ALLOWED_HOSTS=127.0.0.1,localhost,testserver
+ALLOWED_ORIGINS=http://127.0.0.1:5173,http://localhost:5173
+RUN_JOB_WORKER_IN_WEB=1
+REGISTRATION_MODE=open
+```
+
+Không thêm username/password Vinhomes vào file cấu hình. Người dùng nhập chúng tại màn hình `/login`; password chỉ tồn tại trong request đăng nhập.
+
+### 3.4. Khởi động
+
+Mở hai terminal tại thư mục project.
+
+Terminal 1:
 
 ```bash
-python3 -m uvicorn backend.main:app --reload
+source .venv/bin/activate
+python -m uvicorn backend.main:app --reload --port 8000
+```
+
+Terminal 2:
+
+```bash
 npm --prefix frontend run dev
 ```
 
-Open `http://127.0.0.1:5173`.
+Mở <http://127.0.0.1:5173>.
 
-Development uses `control_panel.db` and creates `.control_panel.key` with mode `0600` when the first token is encrypted. Both files are ignored. Deleting the key makes previously stored tokens unreadable and requires users to sign in again.
+Vite proxy request `/api` sang backend port `8000`.
 
-## Single-Server Build
-
-```bash
-npm --prefix frontend run build
-python3 -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-```
-
-FastAPI detects `frontend/dist` only at process startup. Build before starting the server, then open `http://127.0.0.1:8000`.
-
-## Verification
-
-Safe backend tests:
-
-```bash
-python3 -m unittest discover -s tests
-```
-
-Frontend production build and dependency audit:
+### 3.5. Chạy single-server sau khi build
 
 ```bash
 npm --prefix frontend run build
-npm --prefix frontend audit --omit=dev
+source .venv/bin/activate
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-## Production Deployment
+Mở <http://127.0.0.1:8000>.
 
-Public deployment requires HTTPS, PostgreSQL, a separate worker, explicit host/origin values, and an explicit registration policy. SQLite and the in-web worker are rejected when `APP_ENV=production`.
+FastAPI chỉ mount `frontend/dist` khi process khởi động. Nếu build sau khi server đã chạy, phải restart server.
 
-1. Copy `.env.production.example` to `.env.production`.
-2. Generate a token-encryption key:
+## 4. Supabase PostgreSQL
+
+Ứng dụng dùng Supabase như PostgreSQL managed, không dùng Supabase Auth.
+
+### 4.1. Tạo database
+
+1. Mở <https://supabase.com/dashboard>.
+2. Tạo project mới.
+3. Vào **Project Settings → Database → Connect**.
+4. Chọn **Session pooler** khi deploy trên Wasmer hoặc môi trường mạng hạn chế.
+5. Sao chép connection string, không đưa password vào Git.
+
+Định dạng biến bắt buộc:
+
+```dotenv
+DATABASE_URL=postgresql+psycopg://USER:PASSWORD@HOST:PORT/postgres?sslmode=require
+```
+
+Nếu password có ký tự đặc biệt (`@`, `#`, `/`, `:`...), URL-encode password trước khi ghép URL.
+
+Ví dụ cấu trúc pooler, dùng giá trị của project thật:
+
+```text
+postgresql+psycopg://postgres.PROJECT_REF:PASSWORD@aws-0-REGION.pooler.supabase.com:6543/postgres?sslmode=require
+```
+
+Không dùng `anon key` hoặc `service_role key` thay cho `DATABASE_URL`.
+
+### 4.2. Chạy migration local
 
 ```bash
-python3 -c 'import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
+source .venv/bin/activate
+alembic upgrade head
 ```
 
-3. Set `APP_DOMAIN`, `POSTGRES_PASSWORD`, `TOKEN_ENCRYPTION_KEY`, `ALLOWED_HOSTS`, `ALLOWED_ORIGINS`, `device-inf`, and `device-id`.
-4. Choose `REGISTRATION_MODE=open` or `allowlist`. `allowlist` is recommended; populate `ALLOWED_USERNAMES` or `ALLOWED_UPSTREAM_SUBJECTS`.
-5. Build and start PostgreSQL, migration, web, worker, and Caddy:
+Migration tạo các bảng user, session, provider account, booking config, booking job và job log. Production không tự gọi `create_all()`; phải chạy migration trước.
+
+### 4.3. Kiểm tra kết nối
+
+```bash
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/api/health
+```
+
+Kết quả mong đợi:
+
+```json
+{"status":"ok","version":"2.0.0"}
+```
+
+## Heroku + Supabase
+
+Heroku dùng `heroku.yml` và image Docker hiện tại. Manifest chạy migration trong release phase, web đọc `$PORT`, worker chạy riêng.
+
+### Tạo app và deploy
+
+Tên app Heroku phải duy nhất toàn cầu. Ví dụ:
+
+```bash
+heroku login
+heroku create registerutilityvinhomes
+heroku stack:set container --app registerutilityvinhomes
+heroku git:remote --app registerutilityvinhomes
+```
+
+Thiết lập Config Vars trong Heroku Dashboard → Settings → Config Vars trước khi push. Không commit, in ra hoặc lưu secret vào shell history.
+
+```text
+APP_ENV=production
+DATABASE_URL=postgresql+psycopg://<SUPABASE_SESSION_POOLER_USER>:<URL_ENCODED_PASSWORD>@<POOLER_HOST>:<PORT>/postgres?sslmode=require
+TOKEN_ENCRYPTION_KEY=<base64url-32-byte-key>
+COOKIE_SECURE=1
+ALLOWED_HOSTS=registerutilityvinhomes.herokuapp.com
+ALLOWED_ORIGINS=https://registerutilityvinhomes.herokuapp.com
+REGISTRATION_MODE=open
+ALLOWED_USERNAMES=
+ALLOWED_UPSTREAM_SUBJECTS=
+RUN_JOB_WORKER_IN_WEB=0
+AUTO_CREATE_SCHEMA=0
+DEVICE_INF=<device-inf>
+DEVICE_ID=<device-id>
+```
+
+Dùng Supabase **Session Pooler** ban đầu. Không dùng `anon key` hoặc `service_role key` thay cho `DATABASE_URL`; URL-encode password nếu có ký tự đặc biệt. Giữ nguyên `TOKEN_ENCRYPTION_KEY`: đổi key làm token Vinhomes đã lưu không giải mã được.
+
+```bash
+git add heroku.yml backend/auth.py tests/test_backend.py .env.production.example README.md CLAUDE.md
+git commit -m "Deploy container app on Heroku"
+git push heroku HEAD:main
+heroku ps:scale web=1:basic worker=1:basic --app registerutilityvinhomes
+```
+
+`web=1` phục vụ website; `worker=1` xử lý booking jobs. Hai Basic dyno có tính phí. Không dùng Eco/sleeping dyno cho job đặt chỗ theo thời gian.
+
+### Kiểm tra
+
+Release phải hoàn tất `alembic upgrade head` trước khi web/worker chạy. Sau deploy:
+
+```bash
+heroku ps --app registerutilityvinhomes
+curl --fail --silent --show-error https://registerutilityvinhomes.herokuapp.com/api/health
+curl --fail --silent --show-error --output /dev/null https://registerutilityvinhomes.herokuapp.com/
+heroku logs --tail --dyno worker.1 --app registerutilityvinhomes
+```
+
+`REGISTRATION_MODE=open` cho phép mọi tài khoản Vinhomes Resident hợp lệ đăng nhập, gồm số điện thoại và email; Vinhomes vẫn xác thực thông tin đăng nhập. Không tạo booking thật để kiểm tra deploy; chỉ test đăng nhập/catalog sau khi xác nhận đúng device headers và database. Nếu tên app đã bị dùng, chọn slug khác rồi cập nhật `ALLOWED_HOSTS`/`ALLOWED_ORIGINS`.
+
+## 5. Deploy bằng Docker Compose
+
+Prepared config `.env.production.example` dùng `DEVICE_INF`/`DEVICE_ID` cho Heroku; Compose vẫn chấp nhận `device-inf`/`device-id` legacy.
+
+
+## 5. Deploy bằng Docker Compose
+
+Cách này chạy PostgreSQL local trong Compose, **không dùng Supabase**.
+
+Nếu muốn dùng Supabase, dùng hướng dẫn Wasmer ở mục 6 hoặc tự chỉnh `compose.yaml` để không ghi đè `DATABASE_URL` về service `db`.
+
+### 5.1. Tạo file production
+
+```bash
+cp .env.production.example .env.production
+```
+
+Tạo khóa mã hóa 32 byte:
+
+```bash
+python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
+```
+
+Điền các biến sau trong `.env.production`:
+
+```dotenv
+APP_ENV=production
+DATABASE_URL=postgresql+psycopg://utility:change-me@db:5432/utility_control
+TOKEN_ENCRYPTION_KEY=<khóa-vừa-tạo>
+COOKIE_SECURE=1
+ALLOWED_HOSTS=booking.example.com
+ALLOWED_ORIGINS=https://booking.example.com
+RUN_JOB_WORKER_IN_WEB=0
+APP_DOMAIN=booking.example.com
+POSTGRES_PASSWORD=<mật-khẩu-postgres-mạnh>
+REGISTRATION_MODE=open
+ALLOWED_USERNAMES=
+device-inf=<device-header-hợp-lệ>
+device-id=<device-header-hợp-lệ>
+```
+
+`ALLOWED_HOSTS` và `ALLOWED_ORIGINS` phải khớp domain thật. Không dùng `*` trong production.
+
+### 5.2. Khởi động
 
 ```bash
 docker compose --env-file .env.production up --build -d
 ```
 
-Caddy obtains TLS certificates for `APP_DOMAIN`. The `web` service is not directly published; Caddy is the only public entrypoint.
+Compose khởi động theo thứ tự:
 
-Run migrations manually when not using Compose:
+1. PostgreSQL
+2. Migration (`alembic upgrade head`)
+3. Web FastAPI
+4. Worker xử lý booking
+5. Caddy HTTPS
+
+Xem log:
 
 ```bash
-alembic upgrade head
+docker compose --env-file .env.production logs -f web worker caddy
 ```
 
-Production does not call `Base.metadata.create_all()`. Apply migrations before starting web and worker processes.
+Dừng ứng dụng:
 
-## Architecture
+```bash
+docker compose --env-file .env.production down
+```
 
-- `backend/main.py`: authenticated HTTP API, security headers, catalog adapters, config/job/log routes, and built frontend serving.
-- `backend/auth.py`: Vinhomes login, encrypted token persistence, opaque web sessions, CSRF/origin checks, and refresh coordination.
-- `backend/vinhomes_client.py`: account-scoped upstream client and coupled read/booking sequence.
-- `backend/job_runner.py`: durable PostgreSQL job claiming, retry/preflight handling, cancellation gate, and manual-review safety.
-- `backend/worker.py`: standalone production worker entrypoint.
-- `backend/db_models.py`: tenant-scoped SQLAlchemy persistence.
-- `migrations/`: Alembic production schema migrations.
-- `frontend/src/pages/`: Login, Dashboard, Booking, Explore, Tickets, and History screens.
+Không dùng `docker compose down -v` nếu chưa muốn xóa volume database.
 
-Booking flow:
+## 6. Deploy lên Wasmer + Supabase
+
+App mặc định đang chạy tại:
+
+<https://vinhome-register.wasmer.app>
+
+### 6.1. Cài và đăng nhập Wasmer CLI
+
+Cài Wasmer theo tài liệu: <https://docs.wasmer.io/edge/cli>.
+
+```bash
+wasmer --version
+wasmer auth login
+wasmer whoami
+```
+
+### 6.2. Build frontend trước khi deploy
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
+
+`frontend/dist` phải tồn tại. FastAPI dùng thư mục này để phục vụ `/` và các route SPA.
+
+### 6.3. Tạo secret trên Wasmer
+
+Thay các giá trị trong dấu `<...>`. Không dán secret vào shell history nếu máy dùng chung.
+
+```bash
+APP=chadashi_work/vinhome-register
+
+wasmer app secret create --app "$APP" APP_ENV production --non-interactive
+wasmer app secret create --app "$APP" COOKIE_SECURE 1 --non-interactive
+wasmer app secret create --app "$APP" DATABASE_URL '<SUPABASE_POOLER_URL>' --non-interactive
+wasmer app secret create --app "$APP" ALLOWED_HOSTS vinhome-register.wasmer.app --non-interactive
+wasmer app secret create --app "$APP" ALLOWED_ORIGINS https://vinhome-register.wasmer.app --non-interactive
+wasmer app secret create --app "$APP" AUTO_CREATE_SCHEMA 0 --non-interactive
+wasmer app secret create --app "$APP" REGISTRATION_MODE open --non-interactive
+wasmer app secret create --app "$APP" ALLOWED_USERNAMES '' --non-interactive
+wasmer app secret create --app "$APP" device-inf '<DEVICE_INF_HOP_LE>' --non-interactive
+wasmer app secret create --app "$APP" device-id '<DEVICE_ID_HOP_LE>' --non-interactive
+```
+
+Tạo `TOKEN_ENCRYPTION_KEY` riêng cho deployment:
+
+```bash
+TOKEN_KEY="$(openssl rand 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+wasmer app secret create --app "$APP" TOKEN_ENCRYPTION_KEY "$TOKEN_KEY" --non-interactive
+unset TOKEN_KEY
+```
+
+Nếu secret đã tồn tại, dùng `update` thay cho `create`:
+
+```bash
+wasmer app secret update --app "$APP" DATABASE_URL '<SUPABASE_POOLER_URL>' --non-interactive
+```
+
+### 6.4. Deploy
+
+```bash
+wasmer app deploy \
+  --dir . \
+  --app-name vinhome-register \
+  --owner chadashi_work \
+  --build-remote \
+  --no-wait
+```
+
+Wasmer Anybuild sẽ cài Python dependencies, chạy migration post-deploy và khởi động Uvicorn.
+
+Kiểm tra:
+
+```bash
+curl https://vinhome-register.wasmer.app/api/health
+wasmer app logs "$APP" --from 10m --max 100
+```
+
+Log thành công cần có các dòng tương tự:
+
+```text
+Context impl PostgresqlImpl
+Application startup complete
+Uvicorn running on http://0.0.0.0:8080
+```
+
+Sau deploy, mở:
+
+<https://vinhome-register.wasmer.app>
+
+### 6.5. Worker trên Wasmer
+
+Ứng dụng production khuyến nghị web và worker chạy tách biệt. Compose đã có service `worker`; Wasmer app một service không tự tạo worker riêng.
+
+Nếu chỉ cần preview giao diện/API, giữ:
+
+```text
+RUN_JOB_WORKER_IN_WEB=0
+```
+
+Muốn chạy booking job trên một instance Wasmer duy nhất, phải đánh giá rõ trade-off và vận hành worker trong web process; không dùng cấu hình này cho hệ thống production nhiều instance nếu chưa có cơ chế claim job riêng.
+
+## 7. Kiểm thử
+
+Backend tests dùng database in-memory và mock toàn bộ upstream Vinhomes:
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+Build frontend:
+
+```bash
+npm --prefix frontend run build
+```
+
+Audit dependency production:
+
+```bash
+npm --prefix frontend audit --omit=dev
+```
+
+Không test booking thật bằng test tự động. API upstream là production.
+
+## 8. Luồng đặt chỗ an toàn
 
 ```text
 utilities
-  -> booking times
-  -> classifies
-  -> places
-  -> ticket info
-  -> exact booking POST
+  → booking times
+  → classifies
+  → places
+  → ticket info
+  → exact booking POST
 ```
 
-The utility list exposes optional `utilityGroup` data. The UI derives its “category” view from those groups because the public documentation does not expose an independent category endpoint.
+Các quy tắc không được phá vỡ:
 
-## Session And Job Behavior
+- Chọn lại ngày/tiện ích sẽ xóa các lựa chọn phía sau.
+- Không tự chọn mục đầu tiên, kể cả danh sách chỉ có một mục.
+- Booking chỉ hợp lệ khi đủ `utility_id`, `time_constraint_id`, `classify_id`, `place_id`, `place_utility_id`.
+- Mỗi tài khoản chỉ có một job đang hoạt động.
+- Sau khi vào `submitting`, không thể dừng request đang bay.
+- Phản hồi mơ hồ chuyển sang `manual_review`, không tự POST lần hai.
+- Xác nhận booking bắt buộc gõ `BOOK`; xử lý manual review bắt buộc gõ `RESOLVE`.
+- Job dừng sau tối đa 30 lần thử hoặc 2 giờ.
+- Không lưu hoặc hiển thị password, token, cookie hay authorization header trong log.
 
-- Browser sessions have a seven-day absolute lifetime and a twelve-hour idle limit.
-- The browser never receives Vinhomes access/refresh tokens.
-- Access/refresh tokens use AES-GCM at rest; the password is never written to the database.
-- Logout revokes the current web session but does not silently delete a scheduled server-side job.
-- A stop request cancels jobs that have not reached final submission.
-- Once final submission starts, the HTTP request cannot be interrupted. A later success is recorded even if stop was requested.
-- A worker restart during final submission moves the job to `manual_review`; the user must inspect Resident booking history and resolve it from the History page.
-- Preflight failures retry at the configured interval for up to 30 attempts or two hours, whichever comes first.
+## 9. Cấu trúc chính
 
-## Secret History Warning
+- `backend/main.py`: API FastAPI, security middleware và phục vụ SPA.
+- `backend/auth.py`: login Vinhomes, session, CSRF, refresh và token encryption.
+- `backend/vinhomes_client.py`: client upstream theo từng account.
+- `backend/job_runner.py`: claim job, preflight, retry, cancel và manual review.
+- `backend/worker.py`: entrypoint worker production riêng.
+- `backend/database.py`: SQLAlchemy engine và session.
+- `backend/db_models.py`: model tenant-scoped.
+- `migrations/`: Alembic schema production.
+- `frontend/src/pages/`: Login, Dashboard, Booking, Explore, Tickets và History.
+- `frontend/src/api.ts`: browser API wrapper duy nhất.
+- `frontend/src/styles/`: design tokens và CSS responsive.
 
-`main` still tracks `.env`, `session.json`, and `app.log`; this branch has removed them, but Git history on `main` retains them. Before publishing or deploying:
+## 10. Xử lý lỗi thường gặp
 
-- Rotate the Vinhomes password, tokens, cookies, and device credentials that may have appeared in Git history.
-- Remove secret/runtime files from tracking and rewrite repository history where appropriate.
-- Do not migrate the legacy plaintext `session.json`; require a fresh login through the web UI.
+### `Production requires PostgreSQL via DATABASE_URL`
 
-Adding these files to `.gitignore` does not remove values already committed to Git history.
+Đang chạy `APP_ENV=production` nhưng `DATABASE_URL` là SQLite hoặc chưa được inject. Đặt Supabase/PostgreSQL URL dạng `postgresql+psycopg://...` rồi redeploy.
 
-## API Documentation
+### `couldn't import psycopg` hoặc `libpq library not found`
 
-Unofficial public collection: [Vinhomes Resident API](https://documenter.getpostman.com/view/22928217/2sBXc7Ljt5)
+Đảm bảo `requirements.txt` có các package psycopg hiện tại, sau đó build lại image/deployment:
 
-Use this integration responsibly and in accordance with applicable terms and privacy obligations.
+```bash
+pip install -r requirements.txt
+npm --prefix frontend run build
+```
+
+### Trang `/` trả `404`
+
+Frontend chưa được build hoặc `frontend/dist` bị loại khỏi archive. Chạy:
+
+```bash
+npm --prefix frontend run build
+ls frontend/dist/index.html
+```
+
+Sau đó deploy lại và restart backend.
+
+### `Invalid host header`
+
+`ALLOWED_HOSTS` chưa chứa hostname đang truy cập. Thêm hostname chính xác, ví dụ `vinhome-register.wasmer.app`, rồi redeploy.
+
+### Migration lỗi kết nối Supabase
+
+- Dùng Session pooler port `6543`.
+- Thêm `?sslmode=require`.
+- Kiểm tra project Supabase còn hoạt động.
+- URL-encode password.
+- Không dùng `anon key` thay connection string.
+
+### Không thấy job tự chạy
+
+Kiểm tra worker:
+
+```bash
+docker compose --env-file .env.production logs -f worker
+```
+
+Trên Wasmer, kiểm tra kiến trúc worker trước khi bật booking thật; API/UI healthy không đồng nghĩa worker đang chạy.
+
+## 11. Bảo mật trước khi public
+
+- Đổi mọi credential từng xuất hiện trong Git history hoặc chat.
+- Không commit `.env`, database password, `TOKEN_ENCRYPTION_KEY`, Vinhomes password/token/cookie.
+- Dùng `REGISTRATION_MODE=allowlist`.
+- Dùng HTTPS và cookie secure.
+- Giới hạn `ALLOWED_HOSTS`/`ALLOWED_ORIGINS` theo domain thật.
+- Không dùng dữ liệu production trong test.
+- Kiểm tra quyền truy cập repository GitHub private.
+- Nếu phát hiện secret đã commit, rotate secret trước; xóa file khỏi Git không xóa secret khỏi history.
+
+## 12. Tài liệu liên quan
+
+- GitHub: <https://github.com/Superherokiner/vinhome-register>
+- Wasmer Edge CLI: <https://docs.wasmer.io/edge/cli>
+- Supabase: <https://supabase.com/docs>
+- Vinhomes Resident API collection: <https://documenter.getpostman.com/view/22928217/2sBXc7Ljt5>

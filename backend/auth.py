@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 import os
-from typing import Annotated
+from typing import Annotated, Callable
 
 from fastapi import Depends, HTTPException, Request, Response
 from sqlalchemy import delete, func, select
@@ -12,7 +12,7 @@ from backend.db_models import LoginAttempt, ProviderAccount, User, WebSession, u
 from backend.errors import AppError
 from backend.models import AuthStatus, LoginRequest
 from backend.security import SecretBox, digest, masked_identifier, new_token, safe_json, stable_identifier
-from backend.vinhomes_client import AuthenticationError, VinhomesClient
+from backend.vinhomes_client import AuthenticationError, BookingError, VinhomesClient
 
 SESSION_TTL = timedelta(days=7)
 IDLE_TTL = timedelta(hours=12)
@@ -31,7 +31,10 @@ def _csrf_cookie_name() -> str:
 
 
 def _device_headers() -> tuple[str, str]:
-    return os.getenv("device-inf", ""), os.getenv("device-id", "")
+    return (
+        os.getenv("device-inf") or os.getenv("DEVICE_INF", ""),
+        os.getenv("device-id") or os.getenv("DEVICE_ID", ""),
+    )
 
 
 def _profile_data(response: dict) -> dict:
@@ -337,9 +340,23 @@ def logout(request: Request, response: Response, db: Session) -> None:
     _clear_session_cookie(response)
 
 
-def account_client(db: Session, account: ProviderAccount) -> VinhomesClient:
+def account_client(
+    db: Session,
+    account: ProviderAccount,
+    *,
+    refresh_ahead: bool = False,
+    on_refresh_failure: Callable[[str], None] | None = None,
+) -> VinhomesClient:
+    """Client for ``account``, refreshing its upstream token when needed.
+
+    ``refresh_ahead`` renews the token even if the stored expiry looks far away: the
+    worker uses it just before the opening so the whole run has a full-lifetime token
+    (production tokens died mid-run while their stored expiry still looked valid). If
+    that renewal fails while the current token has not expired, the current token is
+    used and ``on_refresh_failure`` receives the reason.
+    """
     expires_at = _aware(account.access_expires_at) if account.access_expires_at else None
-    needs_refresh = not expires_at or expires_at <= utc_now() + timedelta(minutes=2)
+    needs_refresh = refresh_ahead or not expires_at or expires_at <= utc_now() + timedelta(minutes=2)
     if needs_refresh:
         account = db.scalar(
             select(ProviderAccount)
@@ -366,11 +383,19 @@ def account_client(db: Session, account: ProviderAccount) -> VinhomesClient:
         device_inf=device_inf,
         device_id=device_id,
     )
-    if not account.access_expires_at or _aware(account.access_expires_at) <= utc_now() + timedelta(minutes=2):
+    # Re-read under the row lock: another request may have refreshed meanwhile.
+    expires_at = _aware(account.access_expires_at) if account.access_expires_at else None
+    if refresh_ahead or not expires_at or expires_at <= utc_now() + timedelta(minutes=2):
         try:
             data = client.refresh()
-        except AuthenticationError:
-            raise
+        except BookingError as exc:
+            still_valid = expires_at is not None and expires_at > utc_now()
+            if not (refresh_ahead and still_valid):
+                raise
+            db.rollback()  # release the row lock; nothing was changed
+            if on_refresh_failure is not None:
+                on_refresh_failure(str(exc))
+            return client
         account.encrypted_access_token = box.encrypt(
             str(data["accessToken"]), f"provider-account:{account.id}:access"
         )

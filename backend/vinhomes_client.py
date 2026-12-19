@@ -1,4 +1,6 @@
 import hashlib
+import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import cast
 from collections.abc import Callable
@@ -68,6 +70,86 @@ class BookingCancelledError(BookingError):
     pass
 
 
+DEFAULT_USER_AGENT = "Dart/3.9 (dart:io)"
+DEFAULT_APP_VERSION = "1.5.7"
+
+_REASON_MAX = 200
+_CODE_MAX = 40
+
+
+def _clean(value: Any, limit: int) -> str | None:
+    """Keep a short, single-line, printable excerpt of an upstream field."""
+    if value is None:
+        return None
+    text = "".join(ch if ch.isprintable() else " " for ch in str(value))
+    text = " ".join(text.split())[:limit].strip()
+    return text or None
+
+
+class BookingRejectedError(BookingError):
+    """Vinhomes Resident explicitly refused the booking POST with an HTTP 4xx (not 401).
+
+    Only the short ``message`` and ``code``/``error`` fields are kept, trimmed, so the
+    reason can be shown to the user without carrying the response body around. To tell
+    an application refusal from a gateway block, the response *shape* is kept too: the
+    JSON field names (never their values), or the content type, and the ``Server`` header.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        upstream_code: str | None = None,
+        upstream_message: str | None = None,
+        *,
+        json_keys: list[str] | None = None,
+        content_type: str | None = None,
+        server: str | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.upstream_code = _clean(upstream_code, _CODE_MAX)
+        self.upstream_message = _clean(upstream_message, _REASON_MAX)
+        details = [f"HTTP {status_code}"]
+        if self.upstream_code:
+            details[0] += f', code "{self.upstream_code}"'
+        if json_keys:
+            names = [name for name in (_clean(key, 30) for key in sorted(json_keys)[:10]) if name]
+            details.append("JSON keys: " + ", ".join(names))
+        elif content_type:
+            details.append(_clean(content_type.split(";")[0], 40) or "")
+        if server:
+            details.append(f'server "{_clean(server, 40)}"')
+        text = f"Vinhomes Resident rejected the booking request ({'; '.join(d for d in details if d)})"
+        if self.upstream_message:
+            text += f': "{self.upstream_message}"'
+        super().__init__(text)
+
+    @classmethod
+    def from_response(cls, response: requests.Response) -> "BookingRejectedError":
+        server = response.headers.get("server")
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            return cls(response.status_code, content_type=response.headers.get("content-type"), server=server)
+        code = body.get("code")
+        if code is None:
+            code = body.get("error")
+        return cls(response.status_code, code, body.get("message"), json_keys=list(body), server=server)
+
+
+@dataclass(frozen=True)
+class PreparedBooking:
+    """Kết quả preflight đã kiểm tra xong: chỉ còn đúng một lệnh POST đặt sân.
+
+    Tách ra để worker có thể chuẩn bị trước giờ mở đặt rồi gửi đúng giờ.
+    Không chứa token; ``payload`` có checksum nên không bao giờ được ghi log.
+    """
+
+    payload: dict[str, Any]
+    selection: dict[str, Any]
+
+
 def _is_edge_rejection(response: requests.Response) -> bool:
     """Vinhomes Resident fronts its API with an edge filter that answers HTTP 200 and an
     HTML block page instead of JSON. Without this check the caller only sees a
@@ -110,8 +192,10 @@ class VinhomesClient:
         self.password = password
         self.refresh_token_value = refresh_token
         self.headers = {
-            "user-agent": "Dart/3.9 (dart:io)",
-            "app-version-name": "1.5.7",
+            # Overridable so the tool can present the app version residents actually run;
+            # Vinhomes may refuse bookings from an outdated app while still serving reads.
+            "user-agent": (os.getenv("APP_USER_AGENT") or "").strip() or DEFAULT_USER_AGENT,
+            "app-version-name": (os.getenv("APP_VERSION_NAME") or "").strip() or DEFAULT_APP_VERSION,
             "device-inf": device_inf,
             "accept-language": "vi",
             "accept-encoding": "gzip",
@@ -193,7 +277,7 @@ class VinhomesClient:
                 and response is not None
                 and 400 <= response.status_code < 500
             ):
-                raise BookingError("Vinhomes Resident rejected the booking request") from exc
+                raise BookingRejectedError.from_response(response) from exc
             if not retry_safe:
                 raise UnknownSubmissionError("Booking submission outcome is unknown; manual review required") from exc
             # Đường đọc: giữ lại đủ dấu vết để lần ra nguyên nhân. Mã trạng thái
@@ -239,8 +323,14 @@ class VinhomesClient:
                 "/iam/v0/security/refresh-token",
                 json={"refreshToken": self.refresh_token_value},
             )
-        except BookingError as exc:
+        except AuthenticationError as exc:
             raise AuthenticationError("Vinhomes Resident token refresh failed") from exc
+        except UpstreamStatusError as exc:
+            # Only an explicit refusal means the session is gone. A timeout, 5xx or
+            # 429 at 08:30 is Vinhomes being overloaded: the caller retries.
+            if exc.status_code in (400, 401, 403):
+                raise AuthenticationError("Vinhomes Resident token refresh failed") from exc
+            raise
         data = response.get("data")
         if not isinstance(data, dict) or not data.get("accessToken"):
             raise AuthenticationError("Vinhomes Resident token refresh failed")
@@ -353,19 +443,21 @@ class VinhomesClient:
     def places(
         self,
         utility_id: int,
-        classify_id: int,
+        classify_id: int | None,
         from_time: int,
         time_constraint_id: int,
     ) -> list[PlaceItem]:
+        params: dict[str, Any] = {
+            "fromTime": from_time,
+            "timeConstraintId": time_constraint_id,
+            "monthlyTicket": MONTHLY_TICKET_DISABLED,
+        }
+        if classify_id is not None:
+            params["classifyId"] = classify_id
         response = self._request(
             "GET",
             f"/utility/v0/utility/{utility_id}/places",
-            params={
-                "classifyId": classify_id,
-                "fromTime": from_time,
-                "timeConstraintId": time_constraint_id,
-                "monthlyTicket": MONTHLY_TICKET_DISABLED,
-            },
+            params=params,
         )
         return [self._place(item) for item in self._data(response, "places", allow_empty=True)]
 
@@ -404,26 +496,31 @@ class VinhomesClient:
         config: BookingConfig,
         before_submit: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
+        """Preflight rồi gửi ngay. Giữ nguyên hành vi cũ."""
+        return self.submit_booking(self.prepare_booking(config), before_submit)
+
+    def prepare_booking(self, config: BookingConfig) -> PreparedBooking:
+        """Chạy toàn bộ preflight (chỉ đọc, an toàn thử lại) và dựng sẵn lệnh đặt."""
         if not config.is_complete():
-            raise BookingError("Complete utility, time slot, classify, place, and booking date first")
+            raise BookingError("Complete utility, time slot, place, and booking date first")
         utility_id = cast(int, config.utility_id)
         time_constraint_id = cast(int, config.time_constraint_id)
-        classify_id = cast(int, config.classify_id)
+        classify_id = config.classify_id
         place_id = cast(int, config.place_id)
         place_utility_id = cast(int, config.place_utility_id)
-        booking_date = self.booking_timestamp(config.booking_date, config.timezone)
         slots = self.booking_times(utility_id, config.booking_date, config.timezone)
         slot = next((item for item in slots if item.id == config.time_constraint_id), None)
         if slot is None:
             raise BookingError("Configured time slot is no longer available")
-        classifies = self.classifies(
-            utility_id,
-            time_constraint_id,
-            slot.from_time,
-        )
-        classify = next((item for item in classifies if item.id == config.classify_id), None)
-        if classify is None:
-            raise BookingError("Configured classify is no longer available")
+        if classify_id is not None:
+            classifies = self.classifies(
+                utility_id,
+                time_constraint_id,
+                slot.from_time,
+            )
+            classify = next((item for item in classifies if item.id == classify_id), None)
+            if classify is None:
+                raise BookingError("Configured classify is no longer available")
         places = self.places(
             utility_id,
             classify_id,
@@ -458,14 +555,44 @@ class VinhomesClient:
                 f"but the saved selection has {config.resident_ticket}"
             )
 
+        return self.build_prepared(
+            booking_date=config.booking_date,
+            timezone_name=config.timezone,
+            utility_id=utility_id,
+            resident_ticket=config.resident_ticket,
+            time_constraint_id=time_constraint_id,
+            place_id=place_id,
+            selection={
+                "utilityId": utility_id,
+                "timeConstraintId": time_constraint_id,
+                "classifyId": classify_id,
+                "placeId": place_id,
+                "placeUtilityId": place_utility_id,
+            },
+        )
+
+    @classmethod
+    def build_prepared(
+        cls,
+        *,
+        booking_date: str,
+        timezone_name: str,
+        utility_id: int,
+        resident_ticket: int,
+        time_constraint_id: int,
+        place_id: int,
+        selection: dict[str, Any],
+    ) -> PreparedBooking:
+        """Dựng lệnh đặt từ các mã đã biết, không gọi mạng."""
+        booking_epoch = cls.booking_timestamp(booking_date, timezone_name)
         payload: dict[str, Any] = {
             "bookingRequests": [
                 {
-                    "bookingDate": booking_date,
+                    "bookingDate": booking_epoch,
                     "placeId": place_id,
                     "timeConstraintId": time_constraint_id,
                     "utilityId": utility_id,
-                    "residentTicket": config.resident_ticket,
+                    "residentTicket": resident_ticket,
                     "residentChildTicket": None,
                     "guestTicket": None,
                     "guestChildTicket": None,
@@ -475,9 +602,15 @@ class VinhomesClient:
             "vinClubPoint": None,
             "deviceType": "ANDROID",
         }
-        payload["cs"] = self._checksum(
-            [booking_date, place_id, time_constraint_id, utility_id]
-        )
+        payload["cs"] = cls._checksum([booking_epoch, place_id, time_constraint_id, utility_id])
+        return PreparedBooking(payload=payload, selection=dict(selection))
+
+    def submit_booking(
+        self,
+        prepared: PreparedBooking,
+        before_submit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
+        """Gửi đúng một lệnh POST đặt sân. Không bao giờ tự gửi lại."""
         if before_submit:
             before_submit()
         # This POST is deliberately never retried by the client.
@@ -485,17 +618,11 @@ class VinhomesClient:
             "POST",
             "/utility/v0/customer-utility/booking",
             retry_safe=False,
-            json=payload,
+            json=prepared.payload,
         )
         return {
             "response": self._safe_response(result),
-            "selection": {
-                "utilityId": utility_id,
-                "timeConstraintId": time_constraint_id,
-                "classifyId": classify_id,
-                "placeId": place_id,
-                "placeUtilityId": place_utility_id,
-            },
+            "selection": dict(prepared.selection),
         }
 
     @staticmethod

@@ -4,7 +4,11 @@ import { Redirect, useLocation } from "wouter";
 import { useAuth } from "../AuthContext";
 import { ErrorNotice } from "../components/ErrorNotice";
 import { PageLoader } from "../components/Feedback";
-import { PRODUCT_NAME } from "../copy";
+import {
+  PRODUCT_NAME,
+  UNOFFICIAL_NOTICE,
+  USER_RESPONSIBILITY_NOTICE,
+} from "../copy";
 import { Icons } from "../icons";
 
 const ALLOWED_RETURN = ["/dashboard", "/booking", "/explore", "/tickets", "/history"];
@@ -137,6 +141,9 @@ export default function LoginPage() {
           {submitting && <p className="t-sm">Việc này mất khoảng 3–5 giây.</p>}
         </form>
 
+        <p className="login__disclaimer">
+          <strong>{UNOFFICIAL_NOTICE}</strong> {USER_RESPONSIBILITY_NOTICE}
+        </p>
       </div>
     </main>
   );

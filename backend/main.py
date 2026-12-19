@@ -27,6 +27,7 @@ from backend.auth import (
     login,
     logout,
 )
+from backend.candidates import CandidateError, build_candidates
 from backend.config_store import load_config, save_config
 from backend.database import DATABASE_URL, get_db, init_db
 from backend import errors
@@ -35,6 +36,7 @@ from backend.db_models import BookingJob, JobLog, ProviderAccount, User, WebSess
 from backend.job_runner import JobRunner
 from backend.models import (
     AuthStatus,
+    BookingCandidate,
     BookingConfig,
     BookingHistoryItem,
     CancelBookingRequest,
@@ -235,6 +237,12 @@ def _job_summary(job: BookingJob) -> JobSummary:
         attempt_count=job.attempt_count,
         cancel_requested=job.cancel_requested_at is not None,
         created_at=job.created_at,
+        time_constraint_ids=(
+            json.loads(job.time_constraint_ids) if job.time_constraint_ids else [job.time_constraint_id]
+        ),
+        place_mode=job.place_mode or "exact",
+        candidates=[BookingCandidate(**item) for item in json.loads(job.candidates or "[]")],
+        submission_count=job.submission_count or 0,
     )
 
 
@@ -340,6 +348,9 @@ def update_config(
     )
     if active:
         raise AppError(409, errors.JOB_ACTIVE, "Cancel the active booking job before editing")
+    # Classification is no longer selected by the UI. Keep only legacy IDs
+    # when reconstructing old jobs; new drafts use the unfiltered places query.
+    config.classify_id = None
     return save_config(db, user.id, config)
 
 
@@ -416,6 +427,10 @@ def account_cancel_booking(
         raise AppError(502, errors.CANCEL_AMBIGUOUS, str(exc)) from exc
     except AuthenticationError as exc:
         raise AppError(401, errors.SESSION_EXPIRED, str(exc)) from exc
+    except (UpstreamTimeoutError, UpstreamUnreachableError, UpstreamStatusError) as exc:
+        # Read-type failures can only come from the token refresh before the cancel:
+        # the cancel itself was never sent.
+        raise _upstream_error(exc) from exc
     except BookingError as exc:
         raise AppError(502, errors.CANCEL_REJECTED, str(exc)) from exc
     try:
@@ -494,7 +509,7 @@ def catalog_places(
     utility_id: int = Query(gt=0),
     booking_date: str = Query(min_length=19, max_length=19),
     time_constraint_id: int = Query(gt=0),
-    classify_id: int = Query(gt=0),
+    classify_id: int | None = Query(default=None, gt=0),
     timezone_name: str = Query(default="Asia/Ho_Chi_Minh", alias="timezone"),
 ) -> list[PlaceItem]:
     try:
@@ -560,6 +575,28 @@ def active_job(db: Db, user: UserContext):
     return _job_summary(job) if job else None
 
 
+
+def _job_conflict(db: Session, user_id: int, account_id: int, idempotency_key: str) -> BookingJob | None:
+    """Return the job this key already created, or raise if the account has an unresolved one."""
+    existing = db.scalar(
+        select(BookingJob).where(
+            BookingJob.user_id == user_id,
+            BookingJob.idempotency_key == idempotency_key,
+        )
+    )
+    if existing:
+        return existing
+    active = db.scalar(
+        select(BookingJob).where(
+            BookingJob.account_id == account_id,
+            BookingJob.state.in_(["scheduled", "retry_wait", "running", "submitting", "manual_review"]),
+            BookingJob.cancel_requested_at.is_(None),
+        )
+    )
+    if active:
+        raise AppError(409, errors.JOB_NEEDS_REVIEW, "This Vinhomes Resident account already has an unresolved job")
+    return None
+
 @app.post("/api/jobs", response_model=JobSummary, status_code=201)
 def create_job(
     payload: JobCreateRequest,
@@ -567,26 +604,25 @@ def create_job(
     context: ProtectedContext,
 ) -> JobSummary:
     user, account, _ = context
-    existing = db.scalar(
-        select(BookingJob).where(
-            BookingJob.user_id == user.id,
-            BookingJob.idempotency_key == payload.idempotency_key,
-        )
-    )
+    existing = _job_conflict(db, user.id, account.id, payload.idempotency_key)
     if existing:
         return _job_summary(existing)
-    active = db.scalar(
-        select(BookingJob).where(
-            BookingJob.account_id == account.id,
-            BookingJob.state.in_(["scheduled", "retry_wait", "running", "submitting", "manual_review"]),
-            BookingJob.cancel_requested_at.is_(None),
-        )
-    )
-    if active:
-        raise AppError(409, errors.JOB_NEEDS_REVIEW, "This Vinhomes Resident account already has an unresolved job")
     config = load_config(db, user.id)
     if not config.is_complete():
         raise AppError(422, errors.SELECTION_INCOMPLETE, "Complete and save every booking selection first")
+    # Đọc Vinhomes ngay lúc hẹn giờ: lúc mở cổng worker chỉ gửi, không đọc gì.
+    try:
+        candidates, notes = account_read(db, context, lambda client: build_candidates(client, config))
+    except CandidateError as exc:
+        raise AppError(422, errors.SELECTION_INCOMPLETE, str(exc)) from exc
+    except BookingError as exc:
+        raise _upstream_error(exc) from exc
+    # The upstream read takes seconds; another tab may have armed a job meanwhile.
+    # Serialise on the account row and check again before inserting.
+    db.scalar(select(ProviderAccount).where(ProviderAccount.id == account.id).with_for_update())
+    existing = _job_conflict(db, user.id, account.id, payload.idempotency_key)
+    if existing:
+        return _job_summary(existing)
     scheduled_for = utc_now() if payload.run_immediately else _scheduled_for(config)
     job_start_time = "" if payload.run_immediately else config.start_time
     job = BookingJob(
@@ -603,6 +639,9 @@ def create_job(
         place_id=config.place_id,
         place_utility_id=config.place_utility_id,
         resident_ticket=config.resident_ticket,
+        time_constraint_ids=json.dumps(config.time_constraint_ids),
+        place_mode=config.place_mode,
+        candidates=json.dumps([candidate.model_dump() for candidate in candidates], ensure_ascii=False),
         retry_interval_seconds=config.countdown_seconds,
         scheduled_for=scheduled_for,
         next_attempt_at=scheduled_for,
@@ -625,6 +664,20 @@ def create_job(
                 if payload.run_immediately
                 else "Live booking job armed from the control panel."
             ),
+        )
+    )
+    for note in notes:
+        db.add(JobLog(user_id=user.id, job_id=job.id, level="info", message=note))
+    order = ", ".join(
+        f"{index}. {candidate.slot_label} · {candidate.place_name}"
+        for index, candidate in enumerate(candidates, start=1)
+    )
+    db.add(
+        JobLog(
+            user_id=user.id,
+            job_id=job.id,
+            level="info",
+            message=f"Will try {len(candidates)} courts in order: {order}",
         )
     )
     db.commit()

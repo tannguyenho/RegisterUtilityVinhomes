@@ -96,7 +96,7 @@ const BY_CODE: Record<string, ErrorView> = {
   },
   selection_incomplete: {
     title: "Còn thiếu lựa chọn",
-    hint: "Bạn quay lại và chọn đủ ngày, tiện ích, khung giờ, loại sân và sân cụ thể — hệ thống không tự chọn hộ bất kỳ mục nào.",
+    hint: "Bạn quay lại và chọn đủ ngày, tiện ích, khung giờ và sân cụ thể — hệ thống không tự chọn hộ bất kỳ mục nào.",
     systemFault: false,
     retryable: false,
   },

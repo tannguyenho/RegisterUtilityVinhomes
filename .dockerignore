@@ -8,5 +8,5 @@ app.log
 session.json
 control_panel.db*
 frontend/node_modules
-frontend/dist
+# Keep the production SPA in the deployment archive; FastAPI serves it when present.
 tests

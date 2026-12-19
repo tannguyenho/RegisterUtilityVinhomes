@@ -4,7 +4,13 @@ import { Link, useLocation } from "wouter";
 import { useAuth } from "../AuthContext";
 import { AccountDialog } from "../components/AccountDialog";
 import { ErrorNotice } from "../components/ErrorNotice";
-import { isStoppable, PRODUCT_NAME, stateCopy } from "../copy";
+import {
+  isStoppable,
+  PRODUCT_NAME,
+  stateCopy,
+  UNOFFICIAL_NOTICE,
+  USER_RESPONSIBILITY_NOTICE,
+} from "../copy";
 import { Icons } from "../icons";
 import { useRuntime } from "../RuntimeContext";
 import { useTheme } from "../ThemeContext";
@@ -229,6 +235,8 @@ export default function AppShell({ children }: { children: ReactNode }) {
           <div className="app-footer__inner">
             <p className="app-footer__notice">
               <strong>{PRODUCT_NAME}</strong>
+              <span>{UNOFFICIAL_NOTICE}</span>
+              <span>{USER_RESPONSIBILITY_NOTICE}</span>
             </p>
             <div className="app-footer__meta">
               <span>© {new Date().getFullYear()} {PRODUCT_NAME}</span>

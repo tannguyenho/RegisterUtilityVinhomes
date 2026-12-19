@@ -3,7 +3,6 @@ import type {
   BookingConfig,
   BookingJob,
   Category,
-  Classify,
   LogEntry,
   Place,
   TicketInfo,
@@ -142,25 +141,11 @@ export const api = {
         timezone,
       })}`,
     ),
-  classifies: (input: {
-    utilityId: number;
-    bookingDate: string;
-    timeConstraintId: number;
-    timezone: string;
-  }) =>
-    request<Classify[]>(
-      `/api/catalog/classifies?${params({
-        utility_id: input.utilityId,
-        booking_date: input.bookingDate,
-        time_constraint_id: input.timeConstraintId,
-        timezone: input.timezone,
-      })}`,
-    ),
   places: (input: {
     utilityId: number;
     bookingDate: string;
     timeConstraintId: number;
-    classifyId: number;
+    classifyId?: number;
     timezone: string;
   }) =>
     request<Place[]>(
